@@ -74,6 +74,20 @@ def normalize_language(value: str) -> str:
     return value.split("-", 1)[0] if value else ""
 
 
+def espeak_voice_candidates(requested: str, available) -> list[str]:
+    """Keep explicit regional choices; discover variants for bare language codes."""
+    requested = requested.strip().lower().replace("_", "-")
+    candidates = [requested]
+    if "-" not in requested:
+        variants = sorted(name for name in available if name.startswith(requested + "-"))
+        # Preserve the existing English preference when that voice is installed.
+        if requested == "en" and "en-us" in variants:
+            variants.remove("en-us")
+            variants.insert(0, "en-us")
+        candidates.extend(variants)
+    return candidates
+
+
 def read_cmd2_words(path: Path) -> Iterable[str]:
     """Read words from the legacy CMD2 dictionary without decoding phones."""
     with path.open("rb") as source:

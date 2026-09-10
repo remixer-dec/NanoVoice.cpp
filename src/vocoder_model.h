@@ -31,6 +31,22 @@ struct VocoderWeights {
     ggml_tensor* conv_post_b = nullptr;
 };
 
+enum class VocoderActivation { None, LeakyRelu, Tanh };
+
+// Applied in this order: bias, scale, residual, accumulation, output scale,
+// activation. Tensor operands also become graph dependencies, so stage-loaded
+// weights and residuals remain alive until the fused convolution completes.
+struct VocoderConvEpilogue {
+    ggml_tensor* bias = nullptr;
+    ggml_tensor* tensor_scale = nullptr;
+    ggml_tensor* residual = nullptr;
+    ggml_tensor* accumulation = nullptr;
+    float scale = 1.0f;
+    float output_scale = 1.0f;
+    VocoderActivation activation = VocoderActivation::None;
+    float negative_slope = 0.1f;
+};
+
 struct QuantConvTranspose1dOpData {
     const char* profile_label;
     int kernel_size;
@@ -38,6 +54,7 @@ struct QuantConvTranspose1dOpData {
     int crop_left;
     const int8_t* cached_values = nullptr;
     const float* cached_scales = nullptr;
+    VocoderConvEpilogue epilogue;
 };
 
 struct VocoderQuantConv1dOpData {
@@ -48,6 +65,9 @@ struct VocoderQuantConv1dOpData {
     int dilation;
     const int8_t* cached_values = nullptr;
     const float* cached_scales = nullptr;
+    VocoderConvEpilogue epilogue;
+    // Negative disables input activation; nonnegative is the LeakyReLU slope.
+    float input_negative_slope = -1.0f;
 };
 
 // Shared convolution entry points used by both the original HiFi-GAN
@@ -84,7 +104,9 @@ ggml_tensor* conv1d(
     int padding,
     int dilation,
     std::vector<VocoderQuantConv1dOpData>& op_data,
-    const char* profile_label);
+    const char* profile_label,
+    const VocoderConvEpilogue& epilogue = {},
+    float input_negative_slope = -1.0f);
 
 ggml_tensor* conv_transpose1d(
     ggml_context* ctx,
@@ -94,7 +116,8 @@ ggml_tensor* conv_transpose1d(
     int stride,
     int padding,
     std::vector<QuantConvTranspose1dOpData>& op_data,
-    const char* profile_label);
+    const char* profile_label,
+    const VocoderConvEpilogue& epilogue = {});
 
 ggml_tensor* add_channel_bias(
     ggml_context* ctx,

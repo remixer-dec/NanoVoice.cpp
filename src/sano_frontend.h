@@ -17,7 +17,11 @@ struct SanoFrontendResult {
     std::vector<uint8_t> phoneme_ids;
     // Piper framing: [BOS, PAD, (id, PAD)*, EOS].
     std::vector<int32_t> tokens;
+    // Dictionary misses, including words successfully handled by spelling.
     std::vector<std::string> oov_words;
+    std::vector<std::string> approximated_words;
+    std::vector<std::string> spelled_words;
+    std::vector<std::string> unpronounceable_words;
 };
 
 // Flash/file-backed Sano Piperlite frontend.  SNL1 is intentionally separate
@@ -69,6 +73,17 @@ private:
     bool spell_ascii_word(
         std::string_view word,
         const SanoPiperConfig& config,
+        std::vector<uint8_t>& ids) const;
+    bool spell_word(
+        std::string_view word,
+        const SanoPiperConfig& config,
+        std::vector<uint8_t>& ids) const;
+    bool pronounce_word(
+        std::string_view word,
+        const SanoPiperConfig& config,
+        std::vector<uint8_t>& ids) const;
+    bool pronounce_russian_word(
+        std::string_view word,
         std::vector<uint8_t>& ids) const;
 };
 

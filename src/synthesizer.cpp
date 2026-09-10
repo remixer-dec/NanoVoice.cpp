@@ -473,6 +473,10 @@ void Synthesizer::init_backend(int n_threads) {
         if (threads <= 0) {
             threads = 1;
         }
+        // These TTS graphs contain many small, dependent operators. Starting
+        // one worker per hardware thread multiplies barriers and live scratch.
+        // Explicit thread counts remain available for larger workloads.
+        threads = std::min(threads, 2);
     }
     if (ggml_backend_is_cpu(g_backend)) {
         g_backend_threads = threads;
@@ -480,7 +484,7 @@ void Synthesizer::init_backend(int n_threads) {
         ggml_backend_cpu_set_abort_callback(
             g_backend, backend_abort_callback, nullptr);
     }
-    fprintf(stderr, "[Synthesizer] Backend initialized threads=%d simd=%s\n",
+    fprintf(stderr, "[Synthesizer] Backend initialized threads=%d runtime_kernels=%s\n",
             threads,
             runtime_backend_label());
     mem_trace_rss("after backend init");

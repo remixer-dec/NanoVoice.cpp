@@ -31,11 +31,12 @@ from sano_common import (
     SNL1_HEADER_SIZE as HEADER_SIZE,
     SNL1_MAGIC as MAGIC,
     SNL1_VERSION as VERSION,
+    espeak_voice_candidates,
     normalize_language,
     read_cmd2_words,
 )
 from v2_common import canonical_json
-from sano_g2p import phonetic_units
+from sano_g2p import alphabet_characters, phonetic_units
 
 
 FNV_OFFSET = 14695981039346656037
@@ -99,7 +100,7 @@ def load_config(path: Path):
     return ids, espeak_voice, language
 
 
-def configure_espeak():
+def configure_espeak(espeak_voice: str = "en-us"):
     import os
 
     try:
@@ -139,8 +140,13 @@ def configure_espeak():
     from phonemizer.backend import EspeakBackend
 
     try:
+        available = EspeakBackend.supported_languages()
+        probe_voice = next(
+            name for name in espeak_voice_candidates(espeak_voice, available)
+            if name in available
+        )
         probe = EspeakBackend(
-            "en-us",
+            probe_voice,
             preserve_punctuation=True,
             punctuation_marks=PUNCTUATION_MARKS,
             with_stress=True,
@@ -156,12 +162,10 @@ def configure_espeak():
 
 
 def make_backend(espeak_voice: str):
-    configure_espeak()
+    configure_espeak(espeak_voice)
     from phonemizer.backend import EspeakBackend
 
-    candidates = [espeak_voice]
-    if espeak_voice == "en":
-        candidates.extend(("en-us", "en-gb"))
+    candidates = espeak_voice_candidates(espeak_voice, EspeakBackend.supported_languages())
     last_error = None
     for candidate in candidates:
         try:
@@ -238,12 +242,7 @@ def collect_words(
     for text in texts or []:
         words.update(extract_words(text))
     # The runtime spells OOV words using character pronunciations in this voice.
-    words.update("abcdefghijklmnopqrstuvwxyz0123456789")
-    if language == "vi":
-        # Vietnamese vowel/letter variants, including uppercase and tone marks.
-        letters = "ăâđêôơưáàảãạéèẻẽẹíìỉĩịóòỏõọúùủũụýỳỷỹỵ"
-        letters += "".join(chr(codepoint) for codepoint in range(0x1ea0, 0x1efa))
-        words.update(runtime_word_key(char) for char in letters + letters.upper())
+    words.update(runtime_word_key(char) for char in alphabet_characters(language))
     if language == "en":
         # Runtime OOV spelling uses these names.  Keeping them in the same
         # voice lexicon avoids a second symbol/pronunciation table.
@@ -254,6 +253,15 @@ def collect_words(
                 "tee", "you", "vee", "double", "ex", "why", "zee",
             }
         )
+    if language == "ru":
+        # Case folding happens before the unchanged SNL key/hash encoding.
+        # Match SanoFrontend's Russian text normalization; keep е and ё distinct.
+        russian_lower = str.maketrans(
+            "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ",
+            "абвгдеёжзийклмнопрстуфхцчшщъыьэюя",
+        )
+        words = {word.translate(russian_lower) for word in words}
+        words.difference_update(("ь", "ъ"))
     return sorted(word for word in words if word)
 
 
@@ -356,6 +364,8 @@ def write_snl1(
     bucket_offset = HEADER_SIZE
     blob_offset = bucket_offset + bucket_count * BUCKET_SIZE
     file_size = blob_offset + len(blob)
+    if language == "ru" and file_size >= 10_000_000:
+        raise ValueError("Russian lexicon must stay below 10 MB; use a smaller word list")
     output.parent.mkdir(parents=True, exist_ok=True)
     with output.open("wb") as destination:
         destination.write(
@@ -485,6 +495,8 @@ def write_snl2(
     ):
         if value > 0xFFFFFFFF:
             raise ValueError(f"SNL2 {label} exceeds uint32 limit")
+    if language == "ru" and file_size >= 10_000_000:
+        raise ValueError("Russian lexicon must stay below 10 MB; use a smaller word list")
 
     header = struct.pack(
         "<4sHHI32sIIIIIIII8sBBH",
@@ -519,6 +531,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--phoneme-config", type=Path, required=True,
                         help="Piper phoneme config or sano config with phoneme_id_map")
+    parser.add_argument("--espeak-voice",
+                        help="explicit eSpeak language/region override, e.g. ru or fr-fr")
     parser.add_argument("--cmudict", type=Path,
                         help="optional compiled CMD2/legacy CMU word source")
     parser.add_argument("--word-list", type=Path, action="append", default=[])
@@ -539,6 +553,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmudict is None and not args.word_list and not args.supplemental and not args.text:
         parser.error("provide --cmudict, --word-list, --supplemental, or --text")
     id_map, espeak_voice, language = load_config(args.phoneme_config)
+    if args.espeak_voice:
+        if normalize_language(args.espeak_voice) != language:
+            parser.error("--espeak-voice must match the phoneme config language")
+        espeak_voice = args.espeak_voice
     frontend_hash = map_hash(id_map)
     if (args.format == "snl1" and args.expected_map_hash and
             frontend_hash != args.expected_map_hash.lower()):
@@ -566,7 +584,7 @@ def main(argv: list[str] | None = None) -> int:
             entries.append((word, encoded))
         else:
             skipped.append(word)
-    units = phonetic_units(language, id_map)
+    units = phonetic_units(language, id_map, words)
     entries.extend(units)
     if args.format == "snl2":
         bucket_count, block_count, blob_bytes = write_snl2(
@@ -584,6 +602,7 @@ def main(argv: list[str] | None = None) -> int:
         "frontend": "piperlite",
         "language": language,
         "espeak_voice": espeak_voice,
+        "resolved_espeak_voice": backend.language,
         "phoneme_map_hash": frontend_hash,
         "entry_count": len(entries),
         "source_word_count": len(words),
@@ -592,6 +611,7 @@ def main(argv: list[str] | None = None) -> int:
         "block_count": block_count,
         "load_factor": len(entries) / bucket_count,
         "blob_bytes": blob_bytes,
+        "file_bytes": args.output.stat().st_size,
         "skipped_words": skipped,
         "missing_phoneme_symbols": {
             f"U+{ord(symbol):04X}": count
@@ -606,7 +626,8 @@ def main(argv: list[str] | None = None) -> int:
     manifest_path.write_bytes(canonical_json(manifest))
     print(
         f"wrote {len(entries)} {args.format.upper()} entries to {args.output} "
-        f"({bucket_count} buckets, load={len(entries) / bucket_count:.3f})"
+        f"({bucket_count} buckets, load={len(entries) / bucket_count:.3f}, "
+        f"bytes={args.output.stat().st_size})"
     )
     print(f"phoneme map hash: {frontend_hash}")
     if skipped:

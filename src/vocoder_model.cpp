@@ -573,6 +573,241 @@ static bool is_resblock_conv_label(const char* label) {
             std::strcmp(label, "resblock.convs2") == 0);
 }
 
+static bool has_conv_epilogue(const VocoderConvEpilogue& p) {
+    return p.bias || p.tensor_scale || p.residual || p.accumulation ||
+        p.scale != 1.0f || p.output_scale != 1.0f ||
+        p.activation != VocoderActivation::None;
+}
+
+// Process a contiguous strip while its convolution output is still hot. No
+// extra activation buffer or graph barrier is needed for a custom convolution.
+static void conv_epilogue_strip(float* values, int count, int64_t time,
+                                int64_t channel, int64_t batch,
+                                const VocoderConvEpilogue& p,
+                                int time_step = 1) {
+    if (!has_conv_epilogue(p)) return;
+    const float bias = p.bias ? tensor_get_f32(p.bias, channel) : 0.0f;
+    const float scale = p.tensor_scale ? tensor_get_f32(p.tensor_scale, 0) : p.scale;
+    const bool scaled = p.tensor_scale || p.scale != 1.0f;
+    const char* residual = p.residual
+        ? static_cast<const char*>(p.residual->data) + time * p.residual->nb[0] +
+              channel * p.residual->nb[1] + batch * p.residual->nb[2]
+        : nullptr;
+    const char* accumulation = p.accumulation
+        ? static_cast<const char*>(p.accumulation->data) + time * p.accumulation->nb[0] +
+              channel * p.accumulation->nb[1] + batch * p.accumulation->nb[2]
+        : nullptr;
+    for (int i = 0; i < count; ++i) {
+        float value = values[i];
+        if (p.bias) value += bias;
+        if (scaled) {
+            // Preserve the separate F32 multiply/add rounding of the old graph.
+            // Contracting this into an FMA could alter duration rounding later.
+            volatile float product = value * scale;
+            value = product;
+        }
+        if (residual) {
+            value += *reinterpret_cast<const float*>(residual);
+            residual += time_step * p.residual->nb[0];
+        }
+        if (accumulation) {
+            value = *reinterpret_cast<const float*>(accumulation) + value;
+            accumulation += time_step * p.accumulation->nb[0];
+        }
+        if (p.output_scale != 1.0f) value *= p.output_scale;
+        if (p.activation == VocoderActivation::LeakyRelu) {
+            value = (value > 0.0f ? value : 0.0f) +
+                p.negative_slope * (value < 0.0f ? value : 0.0f);
+        } else if (p.activation == VocoderActivation::Tanh) {
+            value = std::tanh(value);
+        }
+        values[i] = value;
+    }
+}
+
+static void conv_epilogue_range(ggml_tensor* dst, const VocoderConvEpilogue& p,
+                                int ith, int nth, bool split_time) {
+    if (!has_conv_epilogue(p)) return;
+    const int64_t first_t = split_time ? dst->ne[0] * ith / nth : 0;
+    const int64_t last_t = split_time ? dst->ne[0] * (ith + 1) / nth : dst->ne[0];
+    const int64_t first_c = split_time ? 0 : dst->ne[1] * ith / nth;
+    const int64_t last_c = split_time ? dst->ne[1] : dst->ne[1] * (ith + 1) / nth;
+    for (int64_t b = 0; b < dst->ne[2]; ++b) {
+        for (int64_t c = first_c; c < last_c; ++c) {
+            for (int64_t t = first_t; t < last_t; t += 256) {
+                const int count = static_cast<int>(std::min<int64_t>(256, last_t - t));
+                auto* values = reinterpret_cast<float*>(static_cast<char*>(dst->data) +
+                    b * dst->nb[2] + c * dst->nb[1] + t * dst->nb[0]);
+                conv_epilogue_strip(values, count, t, c, b, p);
+#if defined(INFLECT_LOW_MEMORY)
+                runtime_cooperate();
+#endif
+            }
+        }
+    }
+}
+
+static void conv_epilogue_dependencies(ggml_tensor* value,
+                                       const VocoderConvEpilogue& p) {
+    // Slots 0..2 belong to the convolution, including its original bias.
+    static_assert(GGML_MAX_SRC >= 7, "convolution epilogue source capacity");
+    value->src[3] = p.bias;
+    value->src[4] = p.tensor_scale;
+    value->src[5] = p.residual;
+    value->src[6] = p.accumulation;
+}
+
+static void conv_epilogue_op(ggml_tensor* dst, int ith, int nth, void* userdata) {
+    const auto& p = *static_cast<const VocoderConvEpilogue*>(userdata);
+    const auto* input = dst->src[0];
+    const int64_t strips = (dst->ne[0] + 255) / 256;
+    const int64_t jobs = strips * dst->ne[1] * dst->ne[2];
+    for (int64_t job = jobs * ith / nth; job < jobs * (ith + 1) / nth; ++job) {
+        const int64_t t = job % strips * 256;
+        const int64_t c = job / strips % dst->ne[1];
+        const int64_t b = job / strips / dst->ne[1];
+        const int count = static_cast<int>(std::min<int64_t>(256, dst->ne[0] - t));
+        const char* source = static_cast<const char*>(input->data) +
+            b * input->nb[2] + c * input->nb[1] + t * input->nb[0];
+        auto* values = reinterpret_cast<float*>(static_cast<char*>(dst->data) +
+            b * dst->nb[2] + c * dst->nb[1] + t * dst->nb[0]);
+        if (input->nb[0] == sizeof(float)) {
+            std::memcpy(values, source, count * sizeof(float));
+        } else {
+            for (int i = 0; i < count; ++i, source += input->nb[0])
+                values[i] = *reinterpret_cast<const float*>(source);
+        }
+        conv_epilogue_strip(values, count, t, c, b, p);
+#if defined(INFLECT_LOW_MEMORY)
+        runtime_cooperate();
+#endif
+    }
+}
+
+template<class OpData>
+static ggml_tensor* conv_epilogue_graph(ggml_context* ctx, ggml_tensor* input,
+                                        std::vector<OpData>& ops,
+                                        const VocoderConvEpilogue& p) {
+    if (!has_conv_epilogue(p)) return input;
+    ops.push_back({});
+    ops.back().epilogue = p;
+    ggml_tensor* args[] = {input};
+    auto* result = ggml_custom_4d(ctx, GGML_TYPE_F32,
+        input->ne[0], input->ne[1], input->ne[2], input->ne[3], args, 1,
+        conv_epilogue_op, GGML_N_TASKS_MAX, &ops.back().epilogue);
+    conv_epilogue_dependencies(result, p);
+    return result;
+}
+
+#if !defined(INFLECT_LOW_MEMORY)
+// The CPU matmul accepts its native dot-input type directly. Build the same
+// channel-major convolution rows as im2col, preserving every 32-value block
+// and padded element, without retaining an intermediate F32 matrix. Scratch
+// is one block per worker, independent of the window length and channel count.
+template<int Kernel>
+static void quantized_conv_columns(ggml_tensor* dst, int ith, int nth,
+                                   const VocoderQuantConv1dOpData& p) {
+    const ggml_tensor* x = dst->src[0];
+    const int kernel = Kernel ? Kernel : p.kernel_size;
+    const int64_t frames = (x->ne[0] + 2 * p.padding -
+        p.dilation * (kernel - 1) - 1) / p.stride + 1;
+    const int64_t flat = x->ne[1] * kernel;
+    const int64_t rows = frames * x->ne[2];
+    const auto quantize = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float;
+    const size_t block_bytes = ggml_type_size(GGML_TYPE_Q8_0);
+    alignas(32) float block[32];
+    for (int64_t row = rows * ith / nth; row < rows * (ith + 1) / nth; ++row) {
+        const int64_t batch = row / frames;
+        const int64_t origin = (row % frames) * p.stride - p.padding;
+        const bool interior = origin >= 0 &&
+            origin + (kernel - 1) * p.dilation < x->ne[0];
+        const char* source_batch = static_cast<const char*>(x->data) + batch * x->nb[2];
+        char* output = static_cast<char*>(dst->data) + row * dst->nb[1];
+        for (int64_t base = 0; base < dst->ne[0]; base += 32) {
+            int filled = 0;
+            int64_t position = base;
+            while (filled < 32 && position < flat) {
+                const int64_t channel = position / kernel;
+                const int tap = static_cast<int>(position % kernel);
+                const int take = std::min(32 - filled, kernel - tap);
+                const int64_t source_t = origin + tap * p.dilation;
+                const char* source_channel = source_batch + channel * x->nb[1];
+                if (interior) {
+                    const char* source = source_channel + source_t * x->nb[0];
+                    if (p.dilation == 1 && x->nb[0] == sizeof(float)) {
+                        std::memcpy(block + filled, source, take * sizeof(float));
+                    } else {
+                        for (int i = 0; i < take; ++i, source += p.dilation * x->nb[0])
+                            block[filled + i] = *reinterpret_cast<const float*>(source);
+                    }
+                } else {
+                    for (int i = 0; i < take; ++i) {
+                        const int64_t t = source_t + i * p.dilation;
+                        block[filled + i] = t >= 0 && t < x->ne[0]
+                            ? *reinterpret_cast<const float*>(source_channel + t * x->nb[0])
+                            : 0.0f;
+                    }
+                }
+                filled += take;
+                position += take;
+            }
+            std::fill(block + filled, block + 32, 0.0f);
+            if (p.input_negative_slope >= 0.0f) {
+                for (float& value : block) {
+                    value = (value > 0.0f ? value : 0.0f) +
+                        p.input_negative_slope * (value < 0.0f ? value : 0.0f);
+                }
+            }
+            quantize(block, output, 32);
+            output += block_bytes;
+        }
+    }
+}
+
+static void quantized_conv_columns_op(ggml_tensor* dst, int ith, int nth, void* userdata) {
+    const auto& p = *static_cast<const VocoderQuantConv1dOpData*>(userdata);
+    // Constant kernels remove division by the kernel size from row packing.
+    switch (p.kernel_size) {
+        case 1: quantized_conv_columns<1>(dst, ith, nth, p); break;
+        case 3: quantized_conv_columns<3>(dst, ith, nth, p); break;
+        case 5: quantized_conv_columns<5>(dst, ith, nth, p); break;
+        case 7: quantized_conv_columns<7>(dst, ith, nth, p); break;
+        default: quantized_conv_columns<0>(dst, ith, nth, p); break;
+    }
+}
+
+static ggml_tensor* quantized_matrix_conv1d(
+    ggml_context* ctx, ggml_tensor* weight, ggml_tensor* bias, ggml_tensor* input,
+    int kernel, int stride, int padding, int dilation,
+    std::vector<VocoderQuantConv1dOpData>& ops, const char* label,
+    const VocoderConvEpilogue& epilogue, float input_negative_slope) {
+    const int64_t frames = (input->ne[0] + 2 * padding -
+        dilation * (kernel - 1) - 1) / stride + 1;
+    // Both custom nodes share one record, preserving callers' one-record-per-
+    // convolution reservations and the lifetime of their userdata pointers.
+    ops.push_back({label, kernel, stride, padding, dilation});
+    auto& op = ops.back();
+    op.epilogue = epilogue;
+    op.epilogue.bias = bias;
+    op.input_negative_slope = input_negative_slope;
+    ggml_tensor* inputs[] = {input};
+    ggml_tensor* columns = ggml_custom_4d(
+        ctx, GGML_TYPE_Q8_0, weight->ne[0], frames * input->ne[2], 1, 1,
+        inputs, 1, quantized_conv_columns_op, GGML_N_TASKS_MAX, &op);
+    ggml_tensor* matrix = ggml_mul_mat(ctx, weight, columns);
+    ggml_tensor* shaped = ggml_reshape_3d(ctx, matrix, weight->ne[1], frames, input->ne[2]);
+    ggml_tensor* view = ggml_permute(ctx, shaped, 1, 0, 2, 3);
+    ggml_tensor* outputs[] = {view};
+    // Read the strided matmul view directly in the existing epilogue. This
+    // combines the output transpose/copy with bias, residual and activation.
+    ggml_tensor* result = ggml_custom_4d(
+        ctx, GGML_TYPE_F32, frames, weight->ne[1], input->ne[2], 1,
+        outputs, 1, conv_epilogue_op, GGML_N_TASKS_MAX, &op.epilogue);
+    conv_epilogue_dependencies(result, op.epilogue);
+    return result;
+}
+#endif
+
 #if defined(INFLECT_LOW_MEMORY)
 struct Q4Q8TileDot {
     int32_t elements = 0;
@@ -1340,8 +1575,8 @@ static bool quant_conv1d_packed_op(
     const bool use_q4_dot =
         weight->type == GGML_TYPE_Q4_0 &&
         runtime_has_s8_dot_blocks_32();
-    const int64_t time_start = use_q4_dot ? (T * ith) / nth : 0;
-    const int64_t time_end = use_q4_dot ? (T * (ith + 1)) / nth : T;
+    const int64_t time_start = (T * ith) / nth;
+    const int64_t time_end = (T * (ith + 1)) / nth;
     if (time_start == time_end) return true;
     // A short worker slice never uses the rest of a configured tile. In the
     // 34-frame pre-convolution this halves the largest internal allocation.
@@ -1386,13 +1621,11 @@ static bool quant_conv1d_packed_op(
     }
 
     // The Q4 path spends substantially more time gathering and quantizing
-    // input windows than it does in the packed dot product. Split time
-    // across workers so each window is quantized once globally. Other
-    // quantized formats retain the output-channel split used by ggml.
-    const int64_t out_start =
-        use_q4_dot ? 0 : (out_ch * ith) / nth;
-    const int64_t out_end =
-        use_q4_dot ? out_ch : (out_ch * (ith + 1)) / nth;
+    // input windows than it does in the packed dot product. Every packed
+    // format splits time: gathering and quantization happen once globally,
+    // including when no platform-specific integer-dot callback is installed.
+    const int64_t out_start = 0;
+    const int64_t out_end = out_ch;
     if (bias != nullptr) {
         bias_values.resize(
             static_cast<size_t>(out_end - out_start));
@@ -1910,6 +2143,7 @@ static void quant_conv1d_op(
 #if defined(INFLECT_LOW_MEMORY)
     if (quant_conv1d_packed_op(
             dst, ith, nth, p, x, weight, bias)) {
+        conv_epilogue_range(dst, p->epilogue, ith, nth, true);
         const uint64_t out_start =
             (static_cast<uint64_t>(out_ch) * ith) / nth;
         const uint64_t out_end =
@@ -1931,9 +2165,22 @@ static void quant_conv1d_op(
     }
 #endif
 
-    if (p->stride == 1 && is_resblock_conv_label(p->profile_label)) {
+    if (p->stride == 1 && is_resblock_conv_label(p->profile_label)
+#if defined(INFLECT_LOW_MEMORY)
+        // Allocation failures must retain the packed kernel's time ownership.
+        // The legacy im2col fallback partitions output channels instead.
+        && false
+#endif
+    ) {
         if (quant_conv1d_resblock_im2col_op(
                 dst, ith, nth, p, x, weight, bias, traits)) {
+            conv_epilogue_range(dst, p->epilogue, ith, nth,
+#if defined(INFLECT_LOW_MEMORY)
+                                false
+#else
+                                true
+#endif
+            );
 #if defined(INFLECT_LOW_MEMORY)
             const uint64_t out_start =
                 (static_cast<uint64_t>(out_ch) * ith) / nth;
@@ -1963,15 +2210,17 @@ static void quant_conv1d_op(
     const char* x_data = static_cast<const char*>(x->data);
     char* dst_data = static_cast<char*>(dst->data);
 
-    const int64_t o_start = (out_ch * ith) / nth;
-    const int64_t o_end = (out_ch * (ith + 1)) / nth;
+    const int64_t o_start = 0;
+    const int64_t o_end = out_ch;
+    const int64_t t_start = T * ith / nth;
+    const int64_t t_end = T * (ith + 1) / nth;
     for (int64_t o = o_start; o < o_end; o++) {
         const char* row_ptr = static_cast<const char*>(weight->data) + o * weight->nb[1];
         traits->to_float(row_ptr, weight_row.data(), weight->ne[0]);
         const float bias_v = bias != nullptr ? tensor_get_f32(bias, o, 0, 0) : 0.0f;
 
         for (int64_t b = 0; b < batch; b++) {
-            for (int64_t t = 0; t < T; t++) {
+            for (int64_t t = t_start; t < t_end; t++) {
                 float v = bias_v;
                 for (int64_t k = 0; k < p->kernel_size; k++) {
                     const int64_t src_t = t * p->stride + k * p->dilation - p->padding;
@@ -1991,7 +2240,8 @@ static void quant_conv1d_op(
             }
         }
     }
-    const uint64_t outputs = (uint64_t)(o_end - o_start) * (uint64_t)T * (uint64_t)batch;
+    conv_epilogue_range(dst, p->epilogue, ith, nth, true);
+    const uint64_t outputs = (uint64_t)(o_end - o_start) * (uint64_t)(t_end - t_start) * (uint64_t)batch;
     const uint64_t macs = outputs * (uint64_t)p->kernel_size * (uint64_t)in_ch;
     vocode_profile_add_conv1d(p->profile_label, now_ms() - op_start_ms, outputs, macs);
 }
@@ -2155,15 +2405,26 @@ static ggml_tensor* conv1d_vocoder(
     // ggml_im2col only needs this tensor for shape/type; weights are consumed
     // by the padded quantized matrix multiply below. Use F32 columns because
     // this GGML CPU PAD op only supports F32.
-    ggml_tensor* shape_kernel = ggml_new_tensor_3d(gctx, GGML_TYPE_F32, kernel_size, in_ch, out_ch);
-    ggml_tensor* im2col = ggml_im2col(gctx, shape_kernel, x, stride, 0, padding, 0, dilation, 0, false, GGML_TYPE_F32);
-    ggml_tensor* cols = ggml_reshape_2d(gctx, im2col, im2col->ne[0], im2col->ne[2] * im2col->ne[1]);
+    ggml_tensor* cols;
+    int64_t frames;
+    if (kernel_size == 1 && stride == 1 && padding == 0) {
+        // Pointwise convolution needs only a layout conversion, without
+        // im2col's kernel traversal. Quantization consumes contiguous rows.
+        cols = ggml_cont(gctx, ggml_permute(gctx, x, 1, 0, 2, 3));
+        if (x->ne[2] != 1) cols = ggml_reshape_2d(gctx, cols, in_ch, x->ne[0] * x->ne[2]);
+        frames = x->ne[0];
+    } else {
+        ggml_tensor* shape_kernel = ggml_new_tensor_3d(gctx, GGML_TYPE_F32, kernel_size, in_ch, out_ch);
+        ggml_tensor* im2col = ggml_im2col(gctx, shape_kernel, x, stride, 0, padding, 0, dilation, 0, false, GGML_TYPE_F32);
+        cols = ggml_reshape_2d(gctx, im2col, im2col->ne[0], im2col->ne[2] * im2col->ne[1]);
+        frames = im2col->ne[1];
+    }
     if (weight->ne[0] > cols->ne[0]) {
         cols = ggml_pad(gctx, cols, weight->ne[0] - cols->ne[0], 0, 0, 0);
     }
     ggml_tensor* y = ggml_mul_mat(gctx, weight, cols);
     y = ggml_cont(gctx, ggml_transpose(gctx, y));
-    y = ggml_reshape_3d(gctx, y, im2col->ne[1], out_ch, im2col->ne[2]);
+    y = ggml_reshape_3d(gctx, y, frames, out_ch, x->ne[2]);
     if (apply_optional_biases && bias != nullptr) {
         y = add_channel_bias(gctx, y, bias);
     }
@@ -2342,8 +2603,8 @@ static bool quant_conv_transpose1d_packed_op(
     const bool use_q4_dot =
         weight->type == GGML_TYPE_Q4_0 &&
         runtime_has_s8_dot_blocks_32();
-    const int64_t time_start = use_q4_dot ? (out_t * ith) / nth : 0;
-    const int64_t time_end = use_q4_dot ? (out_t * (ith + 1)) / nth : out_t;
+    const int64_t time_start = (out_t * ith) / nth;
+    const int64_t time_end = (out_t * (ith + 1)) / nth;
     if (time_start == time_end) return true;
     const int time_tile = static_cast<int>(std::min<int64_t>(
         runtime_packed_quant_time_tile(), time_end - time_start));
@@ -2380,10 +2641,8 @@ static bool quant_conv_transpose1d_packed_op(
 
     // Match the Conv1d Q4 scheduling: each temporal window is gathered and
     // quantized by only one worker, while every output remains independent.
-    const int64_t out_start =
-        use_q4_dot ? 0 : (out_ch * ith) / nth;
-    const int64_t out_end =
-        use_q4_dot ? out_ch : (out_ch * (ith + 1)) / nth;
+    const int64_t out_start = 0;
+    const int64_t out_end = out_ch;
     const char* x_data = static_cast<const char*>(x->data);
     char* dst_data = static_cast<char*>(dst->data);
     float* window = use_q4_dot
@@ -2713,6 +2972,7 @@ static void quant_conv_transpose1d_op(
 #if defined(INFLECT_LOW_MEMORY)
     if (quant_conv_transpose1d_packed_op(
             dst, ith, nth, p, x, weight)) {
+        conv_epilogue_range(dst, p->epilogue, ith, nth, true);
         const uint64_t out_start =
             (static_cast<uint64_t>(out_ch) * ith) / nth;
         const uint64_t out_end =
@@ -2751,38 +3011,73 @@ static void quant_conv_transpose1d_op(
     const char* x_data = static_cast<const char*>(x->data);
     char* dst_data = static_cast<char*>(dst->data);
 
-    const int64_t o_start = (out_ch * ith) / nth;
-    const int64_t o_end = (out_ch * (ith + 1)) / nth;
-    for (int64_t o = o_start; o < o_end; o++) {
-        const char* row_ptr = static_cast<const char*>(weight->data) + o * weight->nb[1];
-        traits->to_float(row_ptr, weight_row.data(), weight->ne[0]);
-
-        for (int64_t b = 0; b < batch; b++) {
-            for (int64_t t = 0; t < out_t; t++) {
-                const int64_t full_t = t + p->crop_left;
-                float v = 0.0f;
-                for (int64_t k = full_t % p->stride; k < p->kernel_size; k += p->stride) {
-                    if (k > full_t) {
-                        break;
+    // A strip contains consecutive input times from one output stride phase.
+    // Clip its source range once per kernel tap, leaving no division, modulus
+    // or boundary checks in the channel/time MAC loop. Scratch is unchanged:
+    // two 32-float strips and one decoded weight row per worker.
+    constexpr int tile = 32;
+    const int64_t first_t = out_t * ith / nth;
+    const int64_t last_t = out_t * (ith + 1) / nth;
+    if (first_t == last_t) return;
+    // Match packed-path ownership even if only this worker fails to allocate.
+    int64_t cached_channel = -1;
+    uint64_t outputs = 0;
+    for (int64_t b = 0; b < batch; ++b) {
+        for (int64_t o = 0; o < out_ch; ++o) {
+            if (cached_channel != o) {
+                traits->to_float(static_cast<const char*>(weight->data) + o * weight->nb[1],
+                                 weight_row.data(), weight->ne[0]);
+                cached_channel = o;
+            }
+            for (int phase = 0; phase < p->stride; ++phase) {
+                const int64_t phase_start = first_t +
+                    (phase - (first_t + p->crop_left) % p->stride + p->stride) % p->stride;
+                for (int64_t start = phase_start; start < last_t;
+                     start += static_cast<int64_t>(tile) * p->stride) {
+                    const int count = static_cast<int>(std::min<int64_t>(
+                        tile, 1 + (last_t - 1 - start) / p->stride));
+                    float values[tile] = {};
+                    for (int k = phase; k < p->kernel_size; k += p->stride) {
+                        const int64_t origin = (start + p->crop_left - k) / p->stride;
+                        const int begin = static_cast<int>(std::clamp<int64_t>(-origin, 0, count));
+                        const int end = static_cast<int>(std::clamp<int64_t>(in_t - origin, begin, count));
+                        if (begin == end) continue;
+                        float partial[tile] = {};
+                        int64_t c = 0;
+                        for (; c + 3 < in_ch; c += 4) {
+                            const float* w = weight_row.data() + k * in_ch + c;
+                            const char* source = x_data + b * x->nb[2] + c * x->nb[1] +
+                                (origin + begin) * x->nb[0];
+                            for (int t = begin; t < end; ++t, source += x->nb[0]) {
+                                partial[t] +=
+                                    *reinterpret_cast<const float*>(source) * w[0] +
+                                    *reinterpret_cast<const float*>(source + x->nb[1]) * w[1] +
+                                    *reinterpret_cast<const float*>(source + 2 * x->nb[1]) * w[2] +
+                                    *reinterpret_cast<const float*>(source + 3 * x->nb[1]) * w[3];
+                            }
+                        }
+                        for (; c < in_ch; ++c) {
+                            const float w = weight_row.data()[k * in_ch + c];
+                            const char* source = x_data + b * x->nb[2] + c * x->nb[1] +
+                                (origin + begin) * x->nb[0];
+                            for (int t = begin; t < end; ++t, source += x->nb[0])
+                                partial[t] += *reinterpret_cast<const float*>(source) * w;
+                        }
+                        for (int t = begin; t < end; ++t) values[t] += partial[t];
                     }
-                    const int64_t src_t = (full_t - k) / p->stride;
-                    if (src_t < 0 || src_t >= in_t) {
-                        continue;
+                    conv_epilogue_strip(values, count, start, o, b, p->epilogue, p->stride);
+                    char* output = dst_data + b * dst->nb[2] + o * dst->nb[1] + start * dst->nb[0];
+                    for (int t = 0; t < count; ++t, output += p->stride * dst->nb[0]) {
+                        *reinterpret_cast<float*>(output) = values[t];
                     }
-                    const char* x_row = x_data + src_t * x->nb[0] + b * x->nb[2];
-                    const auto* x_f = reinterpret_cast<const float*>(x_row);
-                    v += dot_f32_strided(x_f, (int)(x->nb[1] / sizeof(float)),
-                                         weight_row.data() + k * in_ch, 1,
-                                         (int)in_ch);
-                }
-                *reinterpret_cast<float*>(dst_data + t * dst->nb[0] + o * dst->nb[1] + b * dst->nb[2]) = v;
+                    outputs += count;
 #if defined(INFLECT_LOW_MEMORY)
-                runtime_cooperate();
+                    runtime_cooperate();
 #endif
+                }
             }
         }
     }
-    const uint64_t outputs = (uint64_t)(o_end - o_start) * (uint64_t)out_t * (uint64_t)batch;
     const uint64_t taps_per_output = (uint64_t)((p->kernel_size + p->stride - 1) / p->stride);
     const uint64_t macs = outputs * taps_per_output * (uint64_t)in_ch;
     vocode_profile_add_conv_transpose(p->profile_label, now_ms() - op_start_ms, outputs, macs);
@@ -2871,6 +3166,7 @@ static void sano_float_conv1d_op(ggml_tensor* dst, int ith, int nth, void* userd
                         }
                     }
                 }
+                conv_epilogue_strip(sums, count, start, o, b, p->epilogue);
                 std::memcpy(static_cast<char*>(dst->data) + o * dst->nb[1] +
                                 b * dst->nb[2] + start * sizeof(float),
                             sums, count * sizeof(float));
@@ -2915,6 +3211,7 @@ static void sano_float_transpose_op(ggml_tensor* dst, int ith, int nth, void* us
                         }
                     }
                 }
+                conv_epilogue_strip(sums, count, start, o, b, p->epilogue);
                 std::memcpy(static_cast<char*>(dst->data) + o * dst->nb[1] +
                                 b * dst->nb[2] + start * sizeof(float),
                             sums, count * sizeof(float));
@@ -3025,28 +3322,60 @@ ggml_tensor* conv1d(
     int padding,
     int dilation,
     std::vector<VocoderQuantConv1dOpData>& op_data,
-    const char* profile_label
+    const char* profile_label,
+    const VocoderConvEpilogue& epilogue,
+    float input_negative_slope
 ) {
+#if !defined(INFLECT_LOW_MEMORY)
+    const auto* traits = ggml_get_type_traits_cpu(weight->type);
+    if (ggml_is_quantized(weight->type) && input->type == GGML_TYPE_F32 &&
+        traits && traits->vec_dot && traits->vec_dot_type == GGML_TYPE_Q8_0 &&
+        ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float &&
+        weight->ne[0] >= static_cast<int64_t>(kernel_size) * input->ne[1] &&
+        weight->ne[0] % 32 == 0) {
+        return quantized_matrix_conv1d(ctx, weight, bias, input, kernel_size,
+            stride, padding, dilation, op_data, profile_label, epilogue,
+            input_negative_slope);
+    }
+#endif
+    // Keep existing bounded MCU packing and non-Q8/F16 fallback arithmetic.
+    if (input_negative_slope >= 0.0f)
+        input = ggml_leaky_relu(ctx, input, input_negative_slope, false);
 #if defined(INFLECT_LOW_MEMORY)
+    VocoderConvEpilogue finish = epilogue;
+    finish.bias = nullptr; // Existing custom Conv1D already applies its bias.
     if ((weight->type == GGML_TYPE_F16 || weight->type == GGML_TYPE_F32) &&
         input->type == GGML_TYPE_F32 && input->nb[0] == sizeof(float)) {
         const int64_t frames = (input->ne[0] + 2 * padding -
             dilation * (kernel_size - 1) - 1) / stride + 1;
         op_data.push_back({profile_label, kernel_size, stride, padding, dilation});
+        op_data.back().epilogue = finish;
         ggml_tensor* args[] = {input, weight, bias};
-        return ggml_custom_4d(ctx, GGML_TYPE_F32, frames, weight->ne[2], input->ne[2], 1,
+        auto* result = ggml_custom_4d(ctx, GGML_TYPE_F32, frames, weight->ne[2], input->ne[2], 1,
             args, bias ? 3 : 2, sano_float_conv1d_op, GGML_N_TASKS_MAX, &op_data.back());
+        conv_epilogue_dependencies(result, finish);
+        return result;
     }
-#endif
     ggml_tensor* result = conv1d_vocoder(
         ctx, weight, bias, input, kernel_size, stride, padding, dilation,
         true, op_data, profile_label);
-#if defined(INFLECT_LOW_MEMORY)
-    if (active_weight_cache && ggml_is_quantized(weight->type)) {
-        active_weight_cache->get(weight, op_data.back().cached_values, op_data.back().cached_scales);
+    if (ggml_is_quantized(weight->type)) {
+        op_data.back().epilogue = finish;
+        conv_epilogue_dependencies(result, finish);
+        if (active_weight_cache)
+            active_weight_cache->get(weight, op_data.back().cached_values, op_data.back().cached_scales);
+        return result;
     }
+    return conv_epilogue_graph(ctx, result, op_data, finish);
+#else
+    // Keep ggml's matrix kernel, but perform bias/residual/activation in one
+    // parallel pass instead of separate cast, add, mul and unary graph nodes.
+    auto* result = conv1d_vocoder(ctx, weight, nullptr, input, kernel_size,
+        stride, padding, dilation, true, op_data, profile_label);
+    VocoderConvEpilogue finish = epilogue;
+    finish.bias = bias;
+    return conv_epilogue_graph(ctx, result, op_data, finish);
 #endif
-    return result;
 }
 
 ggml_tensor* conv_transpose1d(
@@ -3057,27 +3386,35 @@ ggml_tensor* conv_transpose1d(
     int stride,
     int padding,
     std::vector<QuantConvTranspose1dOpData>& op_data,
-    const char* profile_label
+    const char* profile_label,
+    const VocoderConvEpilogue& epilogue
 ) {
 #if defined(INFLECT_LOW_MEMORY)
     if ((weight->type == GGML_TYPE_F16 || weight->type == GGML_TYPE_F32) &&
         input->type == GGML_TYPE_F32 && input->nb[0] == sizeof(float)) {
         const int64_t frames = (input->ne[0] - 1) * stride + kernel_size - 2 * padding;
         op_data.push_back({profile_label, kernel_size, stride, padding});
+        op_data.back().epilogue = epilogue;
         ggml_tensor* args[] = {input, weight};
-        return ggml_custom_4d(ctx, GGML_TYPE_F32, frames, weight->ne[1], input->ne[2], 1,
+        auto* result = ggml_custom_4d(ctx, GGML_TYPE_F32, frames, weight->ne[1], input->ne[2], 1,
             args, 2, sano_float_transpose_op, GGML_N_TASKS_MAX, &op_data.back());
+        conv_epilogue_dependencies(result, epilogue);
+        return result;
     }
 #endif
     ggml_tensor* result = quant_or_f16_conv_transpose_1d(
         ctx, weight, input, kernel_size, stride, padding, op_data,
         profile_label);
+    if (ggml_is_quantized(weight->type)) {
+        op_data.back().epilogue = epilogue;
+        conv_epilogue_dependencies(result, epilogue);
 #if defined(INFLECT_LOW_MEMORY)
-    if (active_weight_cache && ggml_is_quantized(weight->type)) {
-        active_weight_cache->get(weight, op_data.back().cached_values, op_data.back().cached_scales);
-    }
+        if (active_weight_cache)
+            active_weight_cache->get(weight, op_data.back().cached_values, op_data.back().cached_scales);
 #endif
-    return result;
+        return result;
+    }
+    return conv_epilogue_graph(ctx, result, op_data, epilogue);
 }
 
 ggml_tensor* add_channel_bias(

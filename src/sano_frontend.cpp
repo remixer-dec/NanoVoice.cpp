@@ -169,6 +169,29 @@ void append_ids(std::vector<uint8_t>& output, const std::vector<uint8_t>& ids) {
     output.insert(output.end(), ids.begin(), ids.end());
 }
 
+std::string normalize_russian(std::string_view input) {
+    std::string text(input);
+    // Russian uppercase letters use two UTF-8 bytes, as do their lowercase
+    // forms. Keep the existing byte-oriented SNL format and hash unchanged.
+    for (size_t pos = 0; pos + 1 < text.size(); ++pos) {
+        if (static_cast<unsigned char>(text[pos]) != 0xD0) continue;
+        const unsigned char next = static_cast<unsigned char>(text[pos + 1]);
+        if (next == 0x81) { // Ё -> ё
+            text[pos] = static_cast<char>(0xD1);
+            text[pos + 1] = static_cast<char>(0x91);
+        } else if (next >= 0x90 && next <= 0x9F) { // А-П -> а-п
+            text[pos + 1] = static_cast<char>(next + 0x20);
+        } else if (next >= 0xA0 && next <= 0xAF) { // Р-Я -> р-я
+            text[pos] = static_cast<char>(0xD1);
+            text[pos + 1] = static_cast<char>(next - 0x20);
+        }
+    }
+    // Compose the two decomposed letters used by the Russian alphabet.
+    replace_all(text, "е\u0308", "ё");
+    replace_all(text, "и\u0306", "й");
+    return text;
+}
+
 } // namespace
 
 SanoFrontend::~SanoFrontend() {
@@ -360,7 +383,13 @@ bool SanoFrontend::lookup(
     std::vector<uint8_t>& ids
 ) const {
     ids.clear();
-    if (!loaded() || word.empty() || word.size() > max_word_bytes_) return false;
+    if (!loaded() || word.empty()) return false;
+    std::string normalized_word;
+    if (language_ == "ru") {
+        normalized_word = normalize_russian(word);
+        word = normalized_word;
+    }
+    if (word.size() > max_word_bytes_) return false;
 
     const uint64_t raw_hash = hash_word(word);
     const uint64_t hash = snl2_ || raw_hash != 0 ? raw_hash : 1;
@@ -511,6 +540,116 @@ bool SanoFrontend::spell_ascii_word(
     return any;
 }
 
+bool SanoFrontend::pronounce_russian_word(
+    std::string_view word,
+    std::vector<uint8_t>& ids
+) const {
+    ids.clear();
+    const std::string lower = normalize_russian(word);
+    if (lower.empty() || lower.size() > 255 || lower.size() % 2 != 0) return false;
+    std::vector<char32_t> letters;
+    for (size_t pos = 0; pos < lower.size(); pos += 2) {
+        const auto lead = static_cast<unsigned char>(lower[pos]);
+        const auto tail = static_cast<unsigned char>(lower[pos + 1]);
+        if ((lead != 0xD0 && lead != 0xD1) || (tail & 0xC0) != 0x80) return false;
+        const char32_t letter = ((lead & 0x1F) << 6) | (tail & 0x3F);
+        if ((letter < U'а' || letter > U'я') && letter != U'ё') return false;
+        letters.push_back(letter);
+    }
+    const auto vowel = [](char32_t letter) {
+        return std::u32string_view(U"аеёиоуыэюя").find(letter) != std::u32string_view::npos;
+    };
+    const auto sign = [](char32_t letter) { return letter == U'ь' || letter == U'ъ'; };
+    const size_t count = letters.size();
+    const auto boundary = [&](size_t end) {
+        if (end == count) return true;
+        // Keep a modifier with its consonant, and keep consonant + soft vowel
+        // together so the generated sound unit can apply palatalization.
+        if (sign(letters[end])) return false;
+        return vowel(letters[end - 1]) || sign(letters[end - 1]) ||
+            std::u32string_view(U"еёиюя").find(letters[end]) == std::u32string_view::npos;
+    };
+    struct Piece {
+        size_t end = 0;
+        bool dictionary = false;
+        std::vector<uint8_t> tokens;
+    };
+    std::vector<int> cost(count + 1, INT_MAX);
+    std::vector<Piece> pieces(count);
+    cost[count] = 0;
+    for (size_t start = count; start-- > 0;) {
+        if (sign(letters[start])) {
+            // Leading/isolated signs have no spoken sound of their own.
+            cost[start] = cost[start + 1];
+            pieces[start].end = start + 1;
+            continue;
+        }
+        for (size_t end = std::min(count, start + 16); end > start; --end) {
+            if (cost[end] == INT_MAX || !boundary(end)) continue;
+            const std::string fragment = lower.substr(start * 2, (end - start) * 2);
+            const auto consider = [&](std::vector<uint8_t>& tokens, bool dictionary) {
+                const int candidate = cost[end] + (dictionary ? 1 : 4);
+                if (candidate < cost[start]) {
+                    cost[start] = candidate;
+                    pieces[start].end = end;
+                    pieces[start].dictionary = dictionary;
+                    pieces[start].tokens = tokens;
+                }
+            };
+            std::vector<uint8_t> tokens;
+            if (end - start >= 2 &&
+                std::any_of(letters.begin() + start, letters.begin() + end, vowel) &&
+                lookup(fragment, tokens)) {
+                consider(tokens, true);
+            }
+            // Python emits at most a 3-letter onset, a sign and a vowel.
+            if (end - start <= 5) {
+                bool found = end == count && lookup("@g2p:ru:final:" + fragment, tokens);
+                if (!found) found = lookup("@g2p:ru:" + fragment, tokens);
+                if (found) consider(tokens, false);
+            }
+        }
+    }
+    if (cost[0] == INT_MAX) return false;
+
+    std::vector<uint8_t> stress, secondary;
+    if (!lookup("@g2p:stress", stress)) return false; // Rebuild older lexicons.
+    lookup("@g2p:secondary", secondary);
+    std::vector<size_t> stressed_pieces;
+    size_t chosen = count;
+    size_t best_score = 0;
+    for (size_t start = 0; start < count; start = pieces[start].end) {
+        const auto& piece = pieces[start];
+        if (std::find(piece.tokens.begin(), piece.tokens.end(), stress[0]) == piece.tokens.end()) continue;
+        stressed_pieces.push_back(start);
+        const bool has_yo = std::find(letters.begin() + start, letters.begin() + piece.end, U'ё')
+                            != letters.begin() + piece.end;
+        const size_t score = (has_yo ? 1000000 : 0) +
+            (piece.dictionary ? 10000 + piece.end - start : 0);
+        if (score > best_score) {
+            chosen = start;
+            best_score = score;
+        }
+    }
+    // Prefer ё or a known fragment's stress. With only sound units, approximate
+    // penultimate-syllable stress; no rule can infer all Russian OOV stress.
+    if (chosen == count && !stressed_pieces.empty()) {
+        chosen = stressed_pieces[stressed_pieces.size() > 1 ? stressed_pieces.size() - 2 : 0];
+    }
+    bool stressed = false;
+    for (size_t start = 0; start < count; start = pieces[start].end) {
+        for (uint8_t token : pieces[start].tokens) {
+            if (!secondary.empty() && token == secondary[0]) continue;
+            if (token == stress[0]) {
+                if (start != chosen || stressed) continue;
+                stressed = true;
+            }
+            ids.push_back(token);
+        }
+    }
+    return !ids.empty();
+}
+
 bool SanoFrontend::pronounce_word(
     std::string_view word,
     const SanoPiperConfig& config,
@@ -518,6 +657,10 @@ bool SanoFrontend::pronounce_word(
 ) const {
     ids.clear();
     if (word.size() < 2 || word.size() > 255) return false;
+    if (config.language == "ru" &&
+        static_cast<unsigned char>(word.front()) >= 0x80) {
+        return pronounce_russian_word(word, ids);
+    }
     bool has_vowel = false;
     bool capitals = true;
     for (char value : word) {
@@ -597,6 +740,16 @@ bool SanoFrontend::spell_word(
     const SanoPiperConfig& config,
     std::vector<uint8_t>& ids
 ) const {
+    if (config.language == "ru") {
+        // A missing Russian sound unit must not revert to alphabet names,
+        // including in a mixed Latin/Cyrillic token or with an older lexicon.
+        for (unsigned char byte : word) {
+            if (byte == 0xD0 || byte == 0xD1) {
+                ids.clear();
+                return false;
+            }
+        }
+    }
     if (config.language == "en" && spell_ascii_word(word, config, ids)) {
         return true;
     }
@@ -634,7 +787,14 @@ bool SanoFrontend::spell_word(
 }
 
 std::string SanoFrontend::normalize(const std::string& input) const {
-    std::string text = input;
+    std::string text = language_ == "ru" ? normalize_russian(input) : input;
+    replace_all(text, "\u00A0", " ");
+    replace_all(text, "\u202F", " ");
+    replace_all(text, "«", "\"");
+    replace_all(text, "»", "\"");
+    replace_all(text, "،", ",");
+    replace_all(text, "؛", ";");
+    replace_all(text, "؟", "?");
     replace_all(text, "\xE2\x80\x98", "'");
     replace_all(text, "\xE2\x80\x99", "'");
     replace_all(text, "\xE2\x80\x9C", "\"");
@@ -710,6 +870,7 @@ SanoFrontendResult SanoFrontend::process(
                 ++pos;
             }
             const std::string_view word(value.data() + begin, pos - begin);
+            if (config.language == "ru" && (word == "ь" || word == "ъ")) continue;
             bool pronounced = lookup(word, ids);
             if (!pronounced) {
                 result.oov_words.emplace_back(word);

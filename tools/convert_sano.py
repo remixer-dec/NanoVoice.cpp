@@ -241,7 +241,7 @@ def validate_config(config: dict) -> dict[str, object]:
 
     values = {
         "voice": str(require(config, "voice")),
-        "language": str(require(config, "language")),
+        "language": normalize_language(str(require(config, "language"))),
         "sample_rate": int(require(config, "sample_rate")),
         "hop_length": int(require(config, "hop_length")),
         "duration_length_scale": float(require(config, "duration_length_scale")),

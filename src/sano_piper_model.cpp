@@ -83,12 +83,6 @@ bool valid_scalar(const ggml_tensor* value) {
     return value != nullptr && ggml_nelements(value) == 1;
 }
 
-ggml_tensor* scalar_f32(ggml_context* ctx, ggml_tensor* value) {
-    return value->type == GGML_TYPE_F32
-               ? value
-               : ggml_cast(ctx, value, GGML_TYPE_F32);
-}
-
 void linspace01(float* output, int count) {
     if (count <= 0) return;
     if (count == 1) {
@@ -189,11 +183,13 @@ ggml_tensor* build_residual_stack(
             ctx, conv1_w, conv1_b, value, kernel, 1, kernel / 2, 1,
             conv_ops, profile_prefix);
         branch = ggml_silu(ctx, branch);
+        VocoderConvEpilogue finish;
+        finish.tensor_scale = scale;
+        finish.residual = value;
         branch = packed_conv::conv1d(
             ctx, conv2_w, conv2_b, branch, kernel, 1, kernel / 2, 1,
-            conv_ops, profile_prefix);
-        branch = ggml_mul(ctx, branch, scalar_f32(ctx, scale));
-        value = ggml_add(ctx, value, branch);
+            conv_ops, profile_prefix, finish);
+        value = branch;
     }
     return value;
 }

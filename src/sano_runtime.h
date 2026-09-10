@@ -69,6 +69,9 @@ public:
     const float* data() const { return data_; }
     size_t size() const { return size_; }
     bool empty() const { return size_ == 0; }
+    void copy_to(float* destination, size_t offset, size_t count) const {
+        std::copy_n(data_ + offset, count, destination);
+    }
 private:
     void swap(SanoBuffer& other) noexcept {
         std::swap(data_, other.data_);
@@ -76,6 +79,20 @@ private:
     }
     float* data_ = nullptr;
     size_t size_ = 0;
+};
+
+// A graph result is borrowed until the next execution or graph destruction.
+// The tiler copies only its valid core before either can happen, avoiding an
+// allocation and a full halo-inclusive readback for every window.
+struct SanoGraphOutput {
+    ggml_tensor* tensor = nullptr;
+    size_t size() const {
+        return tensor ? static_cast<size_t>(ggml_nelements(tensor)) : 0;
+    }
+    void copy_to(float* destination, size_t offset, size_t count) const {
+        ggml_backend_tensor_get(tensor, destination, offset * sizeof(float),
+                                count * sizeof(float));
+    }
 };
 
 // Clip at real utterance boundaries: synthesizing artificial zero frames
@@ -105,15 +122,14 @@ SanoBuffer sano_run_tiled(const float* input, int frames, int in_channels,
         // outputs are valid, so keep them instead of recomputing a tiny tail.
         // Do not enlarge the graph or shorten the left dependency halo.
         if (right == frames) end = frames;
-        SanoBuffer tile = run(input, frames, left, right - left);
+        auto tile = run(input, frames, left, right - left);
         const int tile_frames = (right - left) * rate;
         if (tile.size() != static_cast<size_t>(tile_frames) * out_channels) return {};
         for (int channel = 0; channel < out_channels; ++channel) {
-            std::copy_n(tile.data() + static_cast<size_t>(channel) * tile_frames +
-                            (start - left) * rate,
-                        (end - start) * rate,
-                        output.data() + static_cast<size_t>(channel) * frames * rate +
-                            start * rate);
+            tile.copy_to(
+                output.data() + static_cast<size_t>(channel) * frames * rate + start * rate,
+                static_cast<size_t>(channel) * tile_frames + (start - left) * rate,
+                (end - start) * rate);
         }
         start = end;
         ++chunks;

@@ -46,7 +46,7 @@ private:
         }
     };
 
-    SanoBuffer run_pre(
+    SanoGraphOutput run_pre(
         GraphState& state,
         ModelLoader& loader,
         const float* input,
@@ -55,7 +55,7 @@ private:
         int frames,
         ggml_backend_t backend);
 
-    SanoBuffer run_stage(
+    SanoGraphOutput run_stage(
         GraphState& state,
         ModelLoader& loader,
         const float* input,
@@ -65,7 +65,7 @@ private:
         int stage,
         ggml_backend_t backend);
 
-    SanoBuffer run_post(
+    SanoGraphOutput run_post(
         GraphState& state,
         ModelLoader& loader,
         const float* input,

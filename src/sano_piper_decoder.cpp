@@ -60,13 +60,6 @@ bool valid_scalar(const ggml_tensor* value) {
     return value != nullptr && ggml_nelements(value) == 1;
 }
 
-ggml_tensor* scalar_f32(ggml_context* ctx, ggml_tensor* value) {
-    if (!value) return nullptr;
-    return value->type == GGML_TYPE_F32
-               ? value
-               : ggml_cast(ctx, value, GGML_TYPE_F32);
-}
-
 ggml_context* new_stage_context(size_t bytes = 192 * 1024) {
     struct ggml_init_params params = {
         .mem_size = bytes,
@@ -76,7 +69,7 @@ ggml_context* new_stage_context(size_t bytes = 192 * 1024) {
     return ggml_init(params);
 }
 
-SanoBuffer execute_stage(
+SanoGraphOutput execute_stage(
     ggml_gallocr_t& allocator,
     ggml_context* ctx,
     ggml_cgraph* graph,
@@ -88,9 +81,10 @@ SanoBuffer execute_stage(
     ggml_backend_t backend,
     const char* label
 ) {
-    SanoBuffer result;
+    SanoGraphOutput result;
     if (!ctx || !graph || !input || !output || !backend ||
         input->type != GGML_TYPE_F32 || output->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(output) ||
         !input_data || offset < 0 || offset + input->ne[0] > full_frames) {
         return result;
     }
@@ -123,15 +117,7 @@ SanoBuffer execute_stage(
         return result;
     }
 
-    if (!result.allocate(static_cast<size_t>(ggml_nelements(output)))) {
-        return {};
-    }
-    ggml_backend_tensor_get(
-        output, result.data(), 0, result.size() * sizeof(float));
-#if defined(INFLECT_LOW_MEMORY)
-    mem_release_to_os();
-#endif
-    return result;
+    return {output};
 }
 
 ggml_tensor* build_residual_bank(
@@ -165,22 +151,27 @@ ggml_tensor* build_residual_bank(
         }
 
         ggml_tensor* value = activated;
+        VocoderConvEpilogue first;
+        first.residual = input;
         value = packed_conv::conv1d(
             ctx, conv1_w, conv1_b, value, kernel, 1,
             kBankDilations1[branch] * (kernel / 2),
-            kBankDilations1[branch], conv_ops, "sano.res.conv1");
-        ggml_tensor* y1 = ggml_add(ctx, value, input);
-        value = ggml_leaky_relu(ctx, y1, 0.1f, false);
+            kBankDilations1[branch], conv_ops, "sano.res.conv1", first);
+        ggml_tensor* y1 = value;
+        VocoderConvEpilogue second;
+        second.residual = y1;
+        second.accumulation = sum;
+        if (active + 1 == config.branch_count(stage))
+            second.output_scale = 1.0f / config.branch_count(stage);
         value = packed_conv::conv1d(
             ctx, conv2_w, conv2_b, value, kernel, 1,
             kBankDilations2[branch] * (kernel / 2),
-            kBankDilations2[branch], conv_ops, "sano.res.conv2");
-        ggml_tensor* y2 = ggml_add(ctx, value, y1);
-        sum = sum == nullptr ? y2 : ggml_add_inplace(ctx, sum, y2);
+            kBankDilations2[branch], conv_ops, "sano.res.conv2", second, 0.1f);
+        sum = value;
         ++active;
     }
     if (!sum || active == 0) return nullptr;
-    return active == 1 ? sum : ggml_scale_inplace(ctx, sum, 1.0f / active);
+    return sum;
 }
 
 ggml_tensor* build_post_filter(
@@ -214,17 +205,20 @@ ggml_tensor* build_post_filter(
             !valid_conv(conv2_w, conv2_b, channels, channels, 3)) {
             return nullptr;
         }
-        ggml_tensor* branch = ggml_leaky_relu(ctx, value, 0.1f, false);
+        ggml_tensor* branch = value;
         const int dilation = 1 + layer;
+        VocoderConvEpilogue activated;
+        activated.activation = VocoderActivation::LeakyRelu;
         branch = packed_conv::conv1d(
             ctx, conv1_w, conv1_b, branch, 3, 1, dilation, dilation,
-            conv_ops, "sano.post_filter.conv1");
-        branch = ggml_leaky_relu(ctx, branch, 0.1f, false);
+            conv_ops, "sano.post_filter.conv1", activated, 0.1f);
+        VocoderConvEpilogue finish;
+        finish.tensor_scale = scale;
+        finish.residual = value;
         branch = packed_conv::conv1d(
             ctx, conv2_w, conv2_b, branch, 3, 1, 1, 1,
-            conv_ops, "sano.post_filter.conv2");
-        branch = ggml_mul(ctx, branch, scalar_f32(ctx, scale));
-        value = ggml_add(ctx, value, branch);
+            conv_ops, "sano.post_filter.conv2", finish);
+        value = branch;
     }
 
     ggml_tensor* out_w = loader.get_tensor("decoder.post_filter.out_conv.weight");
@@ -232,16 +226,18 @@ ggml_tensor* build_post_filter(
     if (!valid_conv(out_w, out_b, channels, 1, config.post_filter_kernel)) {
         return nullptr;
     }
-    ggml_tensor* correction = packed_conv::conv1d(
+    VocoderConvEpilogue finish;
+    finish.scale = config.post_filter_scale;
+    finish.residual = audio;
+    finish.activation = VocoderActivation::Tanh;
+    return packed_conv::conv1d(
         ctx, out_w, out_b, value, config.post_filter_kernel, 1,
-        config.post_filter_kernel / 2, 1, conv_ops, "sano.post_filter.out");
-    correction = ggml_scale(ctx, correction, config.post_filter_scale);
-    return ggml_tanh(ctx, ggml_add(ctx, audio, correction));
+        config.post_filter_kernel / 2, 1, conv_ops, "sano.post_filter.out", finish);
 }
 
 } // namespace
 
-SanoBuffer SanoPiperDecoder::run_pre(
+SanoGraphOutput SanoPiperDecoder::run_pre(
     GraphState& state,
     ModelLoader& loader,
     const float* input,
@@ -250,7 +246,7 @@ SanoBuffer SanoPiperDecoder::run_pre(
     int frames,
     ggml_backend_t backend
 ) {
-    SanoBuffer empty;
+    SanoGraphOutput empty;
     const int in_channels = config_.acoustic_out_channels;
     const int out_channels = config_.decoder_channels[0];
     if (frames <= 0 || !input)
@@ -291,7 +287,7 @@ SanoBuffer SanoPiperDecoder::run_pre(
                          full_frames, offset, value, backend, "sano.pre");
 }
 
-SanoBuffer SanoPiperDecoder::run_stage(
+SanoGraphOutput SanoPiperDecoder::run_stage(
     GraphState& state,
     ModelLoader& loader,
     const float* input,
@@ -301,7 +297,7 @@ SanoBuffer SanoPiperDecoder::run_stage(
     int stage,
     ggml_backend_t backend
 ) {
-    SanoBuffer empty;
+    SanoGraphOutput empty;
     if (stage < 0 || stage >= 3 || input_frames <= 0) return empty;
     const int in_channels = config_.decoder_channels[stage];
     const int out_channels = config_.decoder_channels[stage + 1];
@@ -336,10 +332,11 @@ SanoBuffer SanoPiperDecoder::run_stage(
         ctx, GGML_TYPE_F32, input_frames, in_channels, 1);
     ggml_set_input(source);
     ggml_tensor* value = ggml_leaky_relu(ctx, source, 0.1f, false);
+    VocoderConvEpilogue up_finish;
+    up_finish.bias = up_b;
     value = packed_conv::conv_transpose1d(
         ctx, up_w, value, kernel, stride, padding,
-        transpose_ops, "sano.decoder.upsample");
-    value = packed_conv::add_channel_bias(ctx, value, up_b);
+        transpose_ops, "sano.decoder.upsample", up_finish);
     value = build_residual_bank(ctx, loader, config_, stage, value, conv_ops);
     if (!value) {
         ggml_free(ctx);
@@ -358,7 +355,7 @@ SanoBuffer SanoPiperDecoder::run_stage(
                          full_frames, offset, value, backend, label.c_str());
 }
 
-SanoBuffer SanoPiperDecoder::run_post(
+SanoGraphOutput SanoPiperDecoder::run_post(
     GraphState& state,
     ModelLoader& loader,
     const float* input,
@@ -367,7 +364,7 @@ SanoBuffer SanoPiperDecoder::run_post(
     int frames,
     ggml_backend_t backend
 ) {
-    SanoBuffer empty;
+    SanoGraphOutput empty;
     const int channels = config_.decoder_channels[3];
     if (frames <= 0 || !input)
         return empty;
@@ -391,11 +388,12 @@ SanoBuffer SanoPiperDecoder::run_post(
     ggml_tensor* source =
         ggml_new_tensor_3d(ctx, GGML_TYPE_F32, frames, channels, 1);
     ggml_set_input(source);
-    ggml_tensor* value = ggml_leaky_relu(ctx, source, 0.01f, false);
+    ggml_tensor* value = source;
+    VocoderConvEpilogue finish;
+    finish.activation = VocoderActivation::Tanh;
     value = packed_conv::conv1d(
         ctx, post_w, post_b, value, config_.decoder_post_kernel, 1,
-        config_.decoder_post_kernel / 2, 1, conv_ops, "sano.decoder.post");
-    value = ggml_tanh(ctx, value);
+        config_.decoder_post_kernel / 2, 1, conv_ops, "sano.decoder.post", finish, 0.01f);
     value = build_post_filter(ctx, loader, config_, value, conv_ops);
     if (!value) {
         ggml_free(ctx);
