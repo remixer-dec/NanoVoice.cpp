@@ -32,6 +32,22 @@ using QuantizeF32ToQ8Blocks32Fn = void (*)(
     uint64_t* max_cycles,
     uint64_t* scale_cycles,
     uint64_t* convert_cycles);
+
+// Two contiguous weight rows, with the original 32-value block boundaries.
+// Values are 16-byte aligned. Results are channel-major; result_stride >= rows.
+// A zero input scale may accompany uninitialized bytes when skip_zero is true.
+using DotS8ScaledPairBlocks32Fn = void (*)(
+    const int8_t* weights,
+    const float* weight_scales,
+    const int8_t* inputs,
+    const float* input_scales,
+    float* results,
+    size_t blocks,
+    size_t rows,
+    size_t result_stride,
+    bool skip_zero,
+    uint64_t* dot_cycles,
+    uint64_t* scale_cycles);
 #endif
 
 struct RuntimeConfig {
@@ -41,6 +57,15 @@ struct RuntimeConfig {
     void* (*scratch_alloc)(size_t bytes, ScratchMemoryKind kind) = nullptr;
     void (*scratch_free)(void* ptr) = nullptr;
     void (*trace_heap)(const char* label) = nullptr;
+    // Return false when this platform cannot report the requested heap.
+    bool (*scratch_memory_info)(ScratchMemoryKind kind,
+                                size_t* free_bytes, size_t* largest_block) = nullptr;
+    // Zero selects automatic sizing; a nonzero value fixes the stage-pair budget.
+    size_t sano_decoder_activation_bytes = 0;
+    unsigned sano_decoder_memory_percent = 90;
+    // Reserve for bounded graphs, graph metadata, Q4/overlap caches and workers.
+    // Audio storage is reserved separately from this configurable allowance.
+    size_t sano_decoder_workspace_bytes = 2 * 1024 * 1024;
     bool (*cancelled)(void* user) = nullptr;
     void* cancellation_user = nullptr;
 #if defined(INFLECT_LOW_MEMORY)
@@ -74,6 +99,10 @@ struct RuntimeConfig {
         int8_t* destination,
         size_t blocks) = nullptr;
     int packed_quant_time_tile = 8;
+    // Payload budget for one Q4 Conv1D worker, including its staging panel.
+    // Zero keeps the configured tile size without applying this bound.
+    size_t packed_conv1d_scratch_budget = 32 * 1024;
+    DotS8ScaledPairBlocks32Fn dot_s8_scaled_pair_blocks_32 = nullptr;
 #endif
     const char* backend_label = nullptr;
 };
@@ -210,6 +239,14 @@ public:
     std::vector<float> synthesize_sano(
         const std::string& text,
         const SanoSynthParams& params = {}
+    );
+    // Split at .!?; before the frontend, then emit one sentence at a time.
+    // Samples are borrowed during the callback. False means failure/cancellation;
+    // callers retaining audio must discard any previously emitted sentences.
+    bool synthesize_sano_streaming(
+        const std::string& text,
+        const SanoSynthParams& params,
+        AudioCallback callback
     );
 
     int sample_rate() const { return sample_rate_; }

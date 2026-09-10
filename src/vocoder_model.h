@@ -10,6 +10,8 @@
 
 namespace inflect {
 
+struct VocoderConv1dReuse;
+
 struct ResBlockWeights {
     std::vector<ggml_tensor*> convs1_w;
     std::vector<ggml_tensor*> convs1_b;
@@ -45,6 +47,8 @@ struct VocoderConvEpilogue {
     float output_scale = 1.0f;
     VocoderActivation activation = VocoderActivation::None;
     float negative_slope = 0.1f;
+    // Sano's residual banks have a fixed add/add/scale epilogue.
+    bool simple_residual = false;
 };
 
 struct QuantConvTranspose1dOpData {
@@ -68,6 +72,8 @@ struct VocoderQuantConv1dOpData {
     VocoderConvEpilogue epilogue;
     // Negative disables input activation; nonnegative is the LeakyReLU slope.
     float input_negative_slope = -1.0f;
+    bool sano_reuse_eligible = false;
+    VocoderConv1dReuse* reuse = nullptr;
 };
 
 // Shared convolution entry points used by both the original HiFi-GAN
@@ -191,7 +197,8 @@ private:
         ggml_tensor* x,
         const ResBlockWeights& w,
         int kernel_size,
-        int max_depth
+        int max_depth,
+        const VocoderConvEpilogue& epilogue = {}
     );
 
     ggml_cgraph* build_vocoder_graph(
@@ -203,6 +210,13 @@ private:
     bool load_pre_stage(ModelLoader& loader);
     bool load_upsample_stage(ModelLoader& loader, int stage);
     bool load_post_stage(ModelLoader& loader);
+
+    ggml_cgraph* build_upsample_stage_graph(
+        ggml_context* ctx,
+        ggml_tensor* input,
+        int stage,
+        ggml_tensor*& output
+    );
 
     std::vector<float> run_pre_stage(
         const std::vector<float>& mel,

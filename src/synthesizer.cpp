@@ -10,6 +10,7 @@
 #include "model_loader.h"
 #include "sano_piper_model.h"
 #include "memory_trace.h"
+#include "inference_runtime.h"
 #include "utils.h"
 #include "../ggml/include/ggml-cpu.h"
 #include <cstdio>
@@ -18,6 +19,7 @@
 #include <cctype>
 #include <cstring>
 #include <fstream>
+#include <new>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <thread>
@@ -692,49 +694,103 @@ std::vector<float> Synthesizer::synthesize_sano(
     const std::string& text,
     const SanoSynthParams& params
 ) {
-    if (!g_backend || !sano_frontend_ || !sano_model_ || !sano_loader_) {
-        fprintf(stderr, "[Synthesizer] Sano model/backend not loaded\n");
+    std::vector<float> result;
+#if defined(__cpp_exceptions)
+    try {
+#endif
+        const bool ok = synthesize_sano_streaming(text, params,
+            [&](const float* samples, size_t count) {
+                result.insert(result.end(), samples, samples + count);
+            });
+        if (!ok) return {};
+#if defined(__cpp_exceptions)
+    } catch (const std::bad_alloc&) {
+        fprintf(stderr, "[SanoMemory] combined audio allocation failed\n");
         return {};
     }
+#endif
+    return result;
+}
+
+bool Synthesizer::synthesize_sano_streaming(
+    const std::string& text,
+    const SanoSynthParams& params,
+    AudioCallback callback
+) {
+    if (!g_backend || !sano_frontend_ || !sano_model_ || !sano_loader_) {
+        fprintf(stderr, "[Synthesizer] Sano model/backend not loaded\n");
+        return false;
+    }
+    if (!callback) return false;
     if (params.speaking_rate < 0.5f || params.speaking_rate > 2.0f ||
         !std::isfinite(params.speaking_rate)) {
         fprintf(stderr,
                 "[Synthesizer] Sano speaking_rate out of range: %.3f\n",
                 params.speaking_rate);
-        return {};
+        return false;
     }
 
-    const uint32_t frontend_started = runtime_now_ms();
-    const SanoFrontendResult frontend = sano_text_to_tokens(text);
-    fprintf(stderr, "[SanoStage] frontend tokens=%zu elapsed_ms=%u\n",
-            frontend.tokens.size(),
-            static_cast<unsigned>(runtime_now_ms() - frontend_started));
-    for (const auto& word : frontend.approximated_words) {
-        fprintf(stderr, "[SanoFrontend] OOV pronunciation fallback: %s\n", word.c_str());
-    }
-    for (const auto& word : frontend.spelled_words) {
-        fprintf(stderr, "[SanoFrontend] OOV spelling fallback: %s\n", word.c_str());
-    }
-    for (const auto& word : frontend.unpronounceable_words) {
+    InferenceThreadpoolScope threadpool(g_backend, g_backend_threads);
+    size_t cursor = 0, sentences = 0;
+    while (cursor < text.size()) {
+        while (cursor < text.size() && std::isspace(static_cast<unsigned char>(text[cursor])))
+            ++cursor;
+        if (cursor == text.size()) break;
+        runtime_cooperate();
+        if (runtime_cancelled()) return false;
+
+        size_t end = text.find_first_of(".!?;", cursor);
+        if (end == std::string::npos) {
+            end = text.size();
+        } else {
+            // Keep punctuation runs and closing quotes/brackets on this sentence.
+            end = text.find_first_not_of(".!?;\"')]}", end + 1);
+            if (end == std::string::npos) end = text.size();
+        }
+        size_t trimmed_end = end;
+        while (trimmed_end > cursor &&
+               std::isspace(static_cast<unsigned char>(text[trimmed_end - 1])))
+            --trimmed_end;
+        const std::string sentence = text.substr(cursor, trimmed_end - cursor);
+        cursor = end;
+        ++sentences;
+        fprintf(stderr, "[SanoStage] sentence=%zu text_bytes=%zu\n", sentences, sentence.size());
+
+        const uint32_t frontend_started = runtime_now_ms();
+        const SanoFrontendResult frontend = sano_text_to_tokens(sentence);
+        fprintf(stderr, "[SanoStage] frontend tokens=%zu elapsed_ms=%u\n",
+                frontend.tokens.size(),
+                static_cast<unsigned>(runtime_now_ms() - frontend_started));
+        for (const auto& word : frontend.approximated_words) {
+            fprintf(stderr, "[SanoFrontend] OOV pronunciation fallback: %s\n", word.c_str());
+        }
+        for (const auto& word : frontend.spelled_words) {
+            fprintf(stderr, "[SanoFrontend] OOV spelling fallback: %s\n", word.c_str());
+        }
+        for (const auto& word : frontend.unpronounceable_words) {
+            fprintf(stderr,
+                    "[SanoFrontend] cannot spell OOV word '%s'; rebuild the lexicon "
+                    "with alphabet coverage or add the word with --text/--supplemental\n",
+                    word.c_str());
+        }
+        if (!frontend.ok || frontend.tokens.empty()) {
+            fprintf(stderr, "[Synthesizer] Sano frontend failed; audio not generated\n");
+            return false;
+        }
+
+        const uint32_t started_ms = runtime_now_ms();
+        const std::vector<float> audio = sano_model_->synthesize(
+            *sano_loader_, frontend.tokens, params.speaking_rate, g_backend);
         fprintf(stderr,
-                "[SanoFrontend] cannot spell OOV word '%s'; rebuild the lexicon "
-                "with alphabet coverage or add the word with --text/--supplemental\n",
-                word.c_str());
+                "[SanoStage] tokens=%zu samples=%zu speaking_rate=%.3f elapsed_ms=%u\n",
+                frontend.tokens.size(), audio.size(), params.speaking_rate,
+                static_cast<unsigned>(runtime_now_ms() - started_ms));
+        if (audio.empty() || runtime_cancelled()) return false;
+        callback(audio.data(), audio.size());
+        if (runtime_cancelled()) return false;
+        // Release this sentence's float audio before starting the next one.
     }
-    if (!frontend.ok || frontend.tokens.empty()) {
-        fprintf(stderr, "[Synthesizer] Sano frontend failed; audio not generated\n");
-        return {};
-    }
-
-    const uint32_t started_ms = runtime_now_ms();
-    SanoThreadpoolScope threadpool(g_backend, g_backend_threads);
-    std::vector<float> audio = sano_model_->synthesize(
-        *sano_loader_, frontend.tokens, params.speaking_rate, g_backend);
-    fprintf(stderr,
-            "[SanoStage] tokens=%zu samples=%zu speaking_rate=%.3f elapsed_ms=%u\n",
-            frontend.tokens.size(), audio.size(), params.speaking_rate,
-            static_cast<unsigned>(runtime_now_ms() - started_ms));
-    return audio;
+    return sentences != 0;
 }
 
 static std::vector<std::string> split_v2_text(const std::string& input,
@@ -876,6 +932,7 @@ void Synthesizer::synthesize_v2_blanked_tokens_streaming(
             return;
         }
     }
+    InferenceThreadpoolScope threadpool(g_backend, g_backend_threads);
 #if defined(INFLECT_LOW_MEMORY)
     if (!v2_model_ || !v2_loader_) {
         static const std::vector<std::string> duration_prefixes = {
@@ -1175,6 +1232,7 @@ void Synthesizer::synthesize_streaming(
         fprintf(stderr, "[Synthesizer] V1 frontend/acoustic model not loaded\n");
         return;
     }
+    InferenceThreadpoolScope threadpool(g_backend, g_backend_threads);
     const std::string dump_dir = debug_dump_dir();
     if (!dump_dir.empty()) {
         ensure_debug_dir(dump_dir);

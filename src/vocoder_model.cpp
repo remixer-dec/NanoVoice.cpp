@@ -2,6 +2,7 @@
 #include "inflect-nano.h"
 #include "memory_trace.h"
 #include "vocoder_quant_math.h"
+#include "sano_chunk_reuse.h"
 #include "../ggml/include/ggml-cpu.h"
 #include <cmath>
 #include <cctype>
@@ -216,6 +217,65 @@ struct VocodePackedProfile {
 
 static VocodePackedProfile g_vocode_packed_profile;
 
+// Allocate only for a profiled Sano run; larger Inflect models do not acquire
+// another scratch/cache allocation. Updates happen once per worker/operator.
+struct SanoPackedShape {
+    const char* label = nullptr;
+    int kernel = 0, dilation = 0, in_channels = 0, out_channels = 0, tile = 0;
+    bool panel = false, cached_weight = false;
+    uint64_t calls = 0, gather = 0, quant = 0, unpack = 0, dot = 0, epilogue = 0, store = 0;
+};
+static constexpr int kSanoProfileShapes = 64;
+static SanoPackedShape* g_sano_shapes = nullptr;
+static int g_sano_shape_count = 0;
+static std::atomic_flag g_sano_shape_lock = ATOMIC_FLAG_INIT;
+
+static void sano_profile_clear_shapes() {
+    if (g_sano_shapes) {
+        for (int i = 0; i < kSanoProfileShapes; ++i) g_sano_shapes[i].~SanoPackedShape();
+        runtime_free_scratch(g_sano_shapes);
+    }
+    g_sano_shapes = nullptr;
+    g_sano_shape_count = 0;
+}
+
+static void sano_profile_add_shape(const SanoPackedShape& value) {
+    if (!value.label || std::strncmp(value.label, "sano.", 5) != 0) return;
+    while (g_sano_shape_lock.test_and_set(std::memory_order_acquire)) {}
+    if (!g_sano_shapes) {
+        g_sano_shapes = static_cast<SanoPackedShape*>(runtime_alloc_scratch(
+            kSanoProfileShapes * sizeof(SanoPackedShape), ScratchMemoryKind::Psram));
+        if (g_sano_shapes) {
+            for (int i = 0; i < kSanoProfileShapes; ++i) new (g_sano_shapes + i) SanoPackedShape();
+        }
+    }
+    if (g_sano_shapes) {
+        int index = 0;
+        for (; index < g_sano_shape_count; ++index) {
+            const auto& entry = g_sano_shapes[index];
+            if (std::strcmp(entry.label, value.label) == 0 &&
+                entry.kernel == value.kernel && entry.dilation == value.dilation &&
+                entry.in_channels == value.in_channels && entry.out_channels == value.out_channels &&
+                entry.tile == value.tile && entry.panel == value.panel &&
+                entry.cached_weight == value.cached_weight) break;
+        }
+        if (index == g_sano_shape_count && index < kSanoProfileShapes) {
+            g_sano_shapes[index] = value;
+            ++g_sano_shape_count;
+        } else if (index < g_sano_shape_count) {
+            auto& entry = g_sano_shapes[index];
+            entry.calls += value.calls;
+            entry.gather += value.gather;
+            entry.quant += value.quant;
+            entry.unpack += value.unpack;
+            entry.dot += value.dot;
+            entry.epilogue += value.epilogue;
+            entry.store += value.store;
+        }
+    }
+    g_sano_shape_lock.clear(std::memory_order_release);
+}
+
 struct VocodeOpProfileBucket {
     const char* label;
     std::atomic<uint32_t> calls;
@@ -249,6 +309,7 @@ static VocodeOpProfileBucket g_vocode_profile_buckets[] = {
 };
 
 static void vocode_profile_reset() {
+    sano_profile_clear_shapes();
     g_vocode_profile.conv1d_calls.store(0);
     g_vocode_profile.conv_transpose_calls.store(0);
     g_vocode_profile.conv1d_ms.store(0);
@@ -474,6 +535,20 @@ static void vocode_profile_log(uint32_t graph_compute_ms) {
             (unsigned long long)
                 g_vocode_packed_profile.output_write_cycles.load());
 #endif
+    for (int i = 0; i < g_sano_shape_count; ++i) {
+        const auto& s = g_sano_shapes[i];
+        std::fprintf(stderr,
+            "[SanoPackedShape] op=%s kernel=%d dilation=%d channels=%d->%d tile=%d "
+            "pack=%s cached_weight=%d calls=%llu gather_cycles=%llu quant_cycles=%llu "
+            "unpack_cycles=%llu dot_reduce_cycles=%llu epilogue_cycles=%llu store_cycles=%llu\n",
+            s.label, s.kernel, s.dilation, s.in_channels, s.out_channels, s.tile,
+            s.panel ? "panel" : "writer", s.cached_weight ? 1 : 0,
+            static_cast<unsigned long long>(s.calls), static_cast<unsigned long long>(s.gather),
+            static_cast<unsigned long long>(s.quant), static_cast<unsigned long long>(s.unpack),
+            static_cast<unsigned long long>(s.dot), static_cast<unsigned long long>(s.epilogue),
+            static_cast<unsigned long long>(s.store));
+    }
+    sano_profile_clear_shapes();
 }
 #else
 static void vocode_profile_reset() {}
@@ -573,6 +648,18 @@ static bool is_resblock_conv_label(const char* label) {
             std::strcmp(label, "resblock.convs2") == 0);
 }
 
+static inline float conv_input_value(float value, float negative_slope) {
+    if (negative_slope < 0.0f) return value;
+    return (value > 0.0f ? value : 0.0f) +
+        negative_slope * (value < 0.0f ? value : 0.0f);
+}
+
+static inline void conv_input_strip(float* values, int count, float negative_slope) {
+    if (negative_slope < 0.0f) return;
+    for (int i = 0; i < count; ++i)
+        values[i] = conv_input_value(values[i], negative_slope);
+}
+
 static bool has_conv_epilogue(const VocoderConvEpilogue& p) {
     return p.bias || p.tensor_scale || p.residual || p.accumulation ||
         p.scale != 1.0f || p.output_scale != 1.0f ||
@@ -597,6 +684,28 @@ static void conv_epilogue_strip(float* values, int count, int64_t time,
         ? static_cast<const char*>(p.accumulation->data) + time * p.accumulation->nb[0] +
               channel * p.accumulation->nb[1] + batch * p.accumulation->nb[2]
         : nullptr;
+    if (p.simple_residual && residual && !p.bias && !scaled &&
+        p.activation == VocoderActivation::None && time_step == 1 &&
+        p.residual->nb[0] == sizeof(float) &&
+        (!p.accumulation || p.accumulation->nb[0] == sizeof(float))) {
+        const auto* r = reinterpret_cast<const float*>(residual);
+        const auto* a = reinterpret_cast<const float*>(accumulation);
+        // Hoist optional operations out of Sano's per-sample loop. Preserve
+        // the original add, accumulation, then output-scale rounding order.
+        if (a) {
+            if (p.output_scale == 1.0f) {
+                for (int i = 0; i < count; ++i) values[i] = a[i] + (values[i] + r[i]);
+            } else {
+                for (int i = 0; i < count; ++i)
+                    values[i] = (a[i] + (values[i] + r[i])) * p.output_scale;
+            }
+        } else if (p.output_scale == 1.0f) {
+            for (int i = 0; i < count; ++i) values[i] += r[i];
+        } else {
+            for (int i = 0; i < count; ++i) values[i] = (values[i] + r[i]) * p.output_scale;
+        }
+        return;
+    }
     for (int i = 0; i < count; ++i) {
         float value = values[i];
         if (p.bias) value += bias;
@@ -626,10 +735,11 @@ static void conv_epilogue_strip(float* values, int count, int64_t time,
 }
 
 static void conv_epilogue_range(ggml_tensor* dst, const VocoderConvEpilogue& p,
-                                int ith, int nth, bool split_time) {
+                                int ith, int nth, bool split_time,
+                                int64_t range_first = -1, int64_t range_last = -1) {
     if (!has_conv_epilogue(p)) return;
-    const int64_t first_t = split_time ? dst->ne[0] * ith / nth : 0;
-    const int64_t last_t = split_time ? dst->ne[0] * (ith + 1) / nth : dst->ne[0];
+    const int64_t first_t = range_first >= 0 ? range_first : (split_time ? dst->ne[0] * ith / nth : 0);
+    const int64_t last_t = range_last >= 0 ? range_last : (split_time ? dst->ne[0] * (ith + 1) / nth : dst->ne[0]);
     const int64_t first_c = split_time ? 0 : dst->ne[1] * ith / nth;
     const int64_t last_c = split_time ? dst->ne[1] : dst->ne[1] * (ith + 1) / nth;
     for (int64_t b = 0; b < dst->ne[2]; ++b) {
@@ -772,6 +882,7 @@ static void quantized_conv_columns_op(ggml_tensor* dst, int ith, int nth, void* 
         case 3: quantized_conv_columns<3>(dst, ith, nth, p); break;
         case 5: quantized_conv_columns<5>(dst, ith, nth, p); break;
         case 7: quantized_conv_columns<7>(dst, ith, nth, p); break;
+        case 11: quantized_conv_columns<11>(dst, ith, nth, p); break;
         default: quantized_conv_columns<0>(dst, ith, nth, p); break;
     }
 }
@@ -812,6 +923,9 @@ static ggml_tensor* quantized_matrix_conv1d(
 struct Q4Q8TileDot {
     int32_t elements = 0;
     int32_t blocks = 0;
+    int result_stride = 0;
+    int weight_rows = 1;
+    DotS8ScaledPairBlocks32Fn paired_dot = nullptr;
     bool sparse_input_blocks = false;
     bool elide_zero_input_values = false;
     VocoderInternalByteScratch input_values;
@@ -841,7 +955,8 @@ struct Q4Q8TileDot {
     bool init(
         int64_t count,
         int tile_capacity,
-        bool sparse_inputs = false
+        bool sparse_inputs = false,
+        bool allow_pair = false
     ) {
         if (count <= 0 || count % kQ4BlockElements != 0 ||
             count > INT32_MAX || tile_capacity <= 0) {
@@ -849,6 +964,10 @@ struct Q4Q8TileDot {
         }
         elements = static_cast<int32_t>(count);
         blocks = elements / kQ4BlockElements;
+        result_stride = tile_capacity;
+        paired_dot = allow_pair && runtime_has_s8_scaled_dot_blocks_32()
+            ? runtime_config().dot_s8_scaled_pair_blocks_32 : nullptr;
+        weight_rows = paired_dot ? 2 : 1;
         sparse_input_blocks = sparse_inputs;
         elide_zero_input_values =
             sparse_inputs &&
@@ -865,15 +984,15 @@ struct Q4Q8TileDot {
                    static_cast<size_t>(tile_capacity) *
                    sizeof(Q4Q8Scale)) &&
                weight_values.try_resize(
-                   static_cast<size_t>(elements)) &&
+                   static_cast<size_t>(elements) * weight_rows) &&
                weight_scale_bits.try_resize(
-                   static_cast<size_t>(blocks) *
+                   static_cast<size_t>(blocks) * weight_rows *
                    sizeof(uint16_t)) &&
                weight_scales.try_resize(
-                   static_cast<size_t>(blocks) *
+                   static_cast<size_t>(blocks) * weight_rows *
                    sizeof(Q4Q8Scale)) &&
                results.try_resize(
-                   static_cast<size_t>(tile_capacity) *
+                   static_cast<size_t>(tile_capacity) * weight_rows *
                    sizeof(float)) &&
                (runtime_has_s8_scaled_dot_blocks_32() ||
                 sums.try_resize(
@@ -1108,7 +1227,8 @@ struct Q4Q8TileDot {
 #endif
     }
 
-    void calculate(int rows) {
+    void calculate(int rows, int output_rows = 1) {
+        GGML_ASSERT(output_rows >= 1 && output_rows <= weight_rows);
         if (runtime_has_s8_scaled_dot_blocks_32()) {
 #if INFLECT_PROFILE_VOCODER_OPS
             const uint32_t started = runtime_now_cycles();
@@ -1120,7 +1240,17 @@ struct Q4Q8TileDot {
             uint64_t* dot_cycles_ptr = nullptr;
             uint64_t* reduce_cycles_ptr = nullptr;
 #endif
-            runtime_dot_s8_scaled_blocks_32(
+            if (output_rows == 2) {
+                paired_dot(
+                    static_cast<const int8_t*>(weight_values.data()),
+                    static_cast<const float*>(weight_scales.data()),
+                    static_cast<const int8_t*>(input_values.data()),
+                    static_cast<const float*>(input_scales.data()),
+                    static_cast<float*>(results.data()),
+                    static_cast<size_t>(blocks), static_cast<size_t>(rows),
+                    static_cast<size_t>(result_stride), sparse_input_blocks,
+                    dot_cycles_ptr, reduce_cycles_ptr);
+            } else runtime_dot_s8_scaled_blocks_32(
                 static_cast<const int8_t*>(
                     weight_values.data()),
                 static_cast<const Q4Q8Scale*>(
@@ -1187,11 +1317,25 @@ struct Q4Q8TileDot {
 #endif
     }
 
+    // Finish while the dot results still reside in internal scratch. Avoid
+    // writing them to PSRAM and then revisiting the whole output tensor.
+    void finish_results(int rows, int64_t time, int64_t channel, int64_t batch,
+                        const VocoderConvEpilogue& epilogue,
+                        const float* bias = nullptr, int time_step = 1,
+                        int output_row = 0) {
+        auto* values = static_cast<float*>(results.data()) + output_row * result_stride;
+        if (bias) {
+            const float offset = *bias;
+            for (int row = 0; row < rows; ++row) values[row] += offset;
+        }
+        conv_epilogue_strip(values, rows, time, channel, batch, epilogue, time_step);
+    }
+
     // Resolve tensor offsets once per tile, not with 64-bit arithmetic for
     // every sample on the 32-bit MCU. Bias addition retains its original order.
     void write_results(char* destination, size_t stride, int rows,
-                       const float* bias = nullptr) const {
-        const auto* values = static_cast<const float*>(results.data());
+                       const float* bias = nullptr, int output_row = 0) const {
+        const auto* values = static_cast<const float*>(results.data()) + output_row * result_stride;
         if (stride == sizeof(float)) {
             if (bias == nullptr) {
                 std::memcpy(destination, values, rows * sizeof(float));
@@ -1216,6 +1360,7 @@ struct Q8HotBlockWriter {
     int tile = 0;
     float* values = nullptr;
     bool skip_zero_blocks = false;
+    float input_negative_slope = -1.0f;
     int32_t next_block = 0;
     int32_t fill = 0;
 
@@ -1225,30 +1370,35 @@ struct Q8HotBlockWriter {
         Q4Q8TileDot& destination,
         int destination_tile,
         float* hot_values,
-        bool skip_zero
+        bool skip_zero,
+        float negative_slope = -1.0f
     ) {
         reset(
             destination,
             destination_tile,
             hot_values,
-            skip_zero);
+            skip_zero,
+            negative_slope);
     }
 
     __attribute__((always_inline)) inline void reset(
         Q4Q8TileDot& destination,
         int destination_tile,
         float* hot_values,
-        bool skip_zero
+        bool skip_zero,
+        float negative_slope = -1.0f
     ) {
         dot = &destination;
         tile = destination_tile;
         values = hot_values;
         skip_zero_blocks = skip_zero;
+        input_negative_slope = negative_slope;
         next_block = 0;
         fill = 0;
     }
 
     __attribute__((always_inline)) inline void flush() {
+        conv_input_strip(values, kQ4BlockElements, input_negative_slope);
         dot->quantize_blocks(
             tile,
             next_block,
@@ -1427,9 +1577,13 @@ struct ConvInputPanel {
     VocoderInternalByteScratch windows;
     bool enabled = false;
 
+    static bool supports(int kernel, int64_t span) {
+        return span > 0 && span <= 128 &&
+            (kernel == 3 || kernel == 5 || kernel == 7 || kernel == 11);
+    }
+
     bool init(int channels, int kernel, int64_t span) {
-        if (channels > 96 || span <= 0 || span > 128 ||
-            (kernel != 3 && kernel != 5 && kernel != 7)) return false;
+        if (channels <= 0 || !supports(kernel, span)) return false;
         const int panel_channels = std::min(channels, kChannels);
         const int row_elements = (panel_channels * kernel + 31) / 32 * 32;
         enabled = source.try_resize(panel_channels * static_cast<size_t>(span) * sizeof(float),
@@ -1468,7 +1622,15 @@ struct ConvInputPanel {
                     for (int t = begin; t < end; ++t, input += x->nb[0])
                         target[t] = *reinterpret_cast<const float*>(input);
                 }
+                // Activate the union of source positions once per channel,
+                // before building overlapping windows and quantizing blocks.
+                conv_input_strip(target + begin, end - begin, p.input_negative_slope);
             }
+            // Packing overwrites only real elements; quantization is read-only.
+            // Clear the fixed tail once, instead of for every temporal window.
+            for (int row = 0; row < kRows; ++row)
+                std::fill(rows + row * elements + channels * Kernel,
+                          rows + (row + 1) * elements, 0.0f);
             for (int start = 0; start < tile_count; start += kRows) {
                 const int count = std::min(kRows, tile_count - start);
                 for (int c = 0; c < channels; ++c) {
@@ -1483,7 +1645,6 @@ struct ConvInputPanel {
                 }
                 for (int row = 0; row < count; ++row) {
                     float* values = rows + row * elements;
-                    std::fill(values + channels * Kernel, values + elements, 0.0f);
                     dot.quantize_blocks(start + row, channel * Kernel / 32,
                                         values, elements / 32, false);
                 }
@@ -1498,6 +1659,7 @@ struct ConvInputPanel {
             case 3: pack<3>(dot, x, p, batch, tile_start, tile_count); break;
             case 5: pack<5>(dot, x, p, batch, tile_start, tile_count); break;
             case 7: pack<7>(dot, x, p, batch, tile_start, tile_count); break;
+            case 11: pack<11>(dot, x, p, batch, tile_start, tile_count); break;
         }
     }
 };
@@ -1550,7 +1712,9 @@ static bool quant_conv1d_packed_op(
     const VocoderQuantConv1dOpData* p,
     const ggml_tensor* x,
     const ggml_tensor* weight,
-    const ggml_tensor* bias
+    const ggml_tensor* bias,
+    int64_t range_first = -1,
+    int64_t range_last = -1
 ) {
     const int64_t T = dst->ne[0];
     const int64_t out_ch = dst->ne[1];
@@ -1575,13 +1739,47 @@ static bool quant_conv1d_packed_op(
     const bool use_q4_dot =
         weight->type == GGML_TYPE_Q4_0 &&
         runtime_has_s8_dot_blocks_32();
-    const int64_t time_start = (T * ith) / nth;
-    const int64_t time_end = (T * (ith + 1)) / nth;
+    const int64_t time_start = range_first >= 0 ? range_first : (T * ith) / nth;
+    const int64_t time_end = range_last >= 0 ? range_last : (T * (ith + 1)) / nth;
     if (time_start == time_end) return true;
     // A short worker slice never uses the rest of a configured tile. In the
     // 34-frame pre-convolution this halves the largest internal allocation.
-    const int time_tile = static_cast<int>(std::min<int64_t>(
+    int time_tile = static_cast<int>(std::min<int64_t>(
         runtime_packed_quant_time_tile(), time_end - time_start));
+    const int weight_rows = use_q4_dot && runtime_has_s8_scaled_dot_blocks_32() &&
+        runtime_config().dot_s8_scaled_pair_blocks_32 ? 2 : 1;
+    if (use_q4_dot) {
+        const size_t budget = runtime_config().packed_conv1d_scratch_budget;
+        const bool scaled_dot = runtime_has_s8_scaled_dot_blocks_32();
+        auto scratch_bytes = [&](int rows) -> uint64_t {
+            const uint64_t elements = static_cast<uint64_t>(packed.elements);
+            const uint64_t blocks = elements / 32;
+            const int64_t span = static_cast<int64_t>(rows - 1) * p->stride +
+                static_cast<int64_t>(p->kernel_size - 1) * p->dilation + 1;
+            // Include dot inputs/results, decoded weight row, bias cache,
+            // object storage and alignment slack. Panel allocation may fail,
+            // so allow for the larger of the panel and writer alternatives.
+            uint64_t bytes = sizeof(Q4Q8TileDot) + 512 +
+                rows * (elements + blocks * sizeof(float) + weight_rows * sizeof(float)) +
+                weight_rows * (elements + blocks * (sizeof(uint16_t) + sizeof(float)));
+            if (!scaled_dot) bytes += rows * blocks * sizeof(int32_t);
+            if (bias) bytes += static_cast<uint64_t>(out_ch) * sizeof(float);
+            const uint64_t writer_bytes = rows * (32 * sizeof(float) + sizeof(Q8HotBlockWriter)) +
+                static_cast<uint64_t>(span) * sizeof(float);
+            uint64_t panel_bytes = 0;
+            if (packed.elements == (flat + 31) / 32 * 32 &&
+                span < static_cast<int64_t>(rows) * p->kernel_size &&
+                ConvInputPanel::supports(p->kernel_size, span)) {
+                const uint64_t channels = std::min<int64_t>(in_ch, ConvInputPanel::kChannels);
+                const uint64_t panel_elements = (channels * p->kernel_size + 31) / 32 * 32;
+                panel_bytes = (channels * span + ConvInputPanel::kRows * panel_elements) * sizeof(float);
+            }
+            return bytes + std::max(writer_bytes, panel_bytes);
+        };
+        while (budget && time_tile > 1 && scratch_bytes(time_tile) > budget)
+            time_tile = (time_tile + 1) / 2;
+        if (budget && scratch_bytes(time_tile) > budget) return false;
+    }
     const size_t weight_row_bytes =
         ggml_row_size(weight->type, packed.elements);
     if (use_q4_dot) {
@@ -1597,7 +1795,7 @@ static bool quant_conv1d_packed_op(
     if (use_q4_dot
             ? (q4_dot == nullptr ||
                !q4_dot->init(
-                   packed.elements, time_tile))
+                   packed.elements, time_tile, false, weight_rows == 2))
             : (!quantized_windows.try_resize(
                    packed.input_bytes *
                        static_cast<size_t>(time_tile)) ||
@@ -1642,6 +1840,8 @@ static bool quant_conv1d_packed_op(
         : input_window.data();
 #if INFLECT_PROFILE_VOCODER_OPS
     uint64_t output_write_cycles = 0;
+    uint64_t epilogue_cycles = 0, store_cycles = 0;
+    const bool profile_sano = p->profile_label && std::strncmp(p->profile_label, "sano.", 5) == 0;
 #endif
     for (int64_t b = 0; b < batch; ++b) {
         for (int64_t tile_start = time_start;
@@ -1747,6 +1947,8 @@ static bool quant_conv1d_packed_op(
                                                     x->nb[0]);
                                 }
                             }
+                            conv_input_strip(channel_span + valid_span_begin,
+                                static_cast<int>(valid_count), p->input_negative_slope);
                             channel_source += x->nb[1];
                         }
                         for (int tile = 0;
@@ -1817,7 +2019,7 @@ static bool quant_conv1d_packed_op(
                                 p->kernel_size,
                                 valid_end));
                         Q8HotBlockWriter writer{
-                            *q4_dot, tile, window, false};
+                            *q4_dot, tile, window, false, p->input_negative_slope};
                         const int64_t source_t =
                             tile_first_source_t +
                             static_cast<int64_t>(begin) *
@@ -1898,9 +2100,9 @@ static bool quant_conv1d_packed_op(
                                     src_t * x->nb[0] +
                                     c * x->nb[1] +
                                     b * x->nb[2];
-                                dst_c[k] =
-                                    *reinterpret_cast<
-                                        const float*>(src);
+                                dst_c[k] = conv_input_value(
+                                    *reinterpret_cast<const float*>(src),
+                                    p->input_negative_slope);
                             }
                         }
                     }
@@ -1920,7 +2122,10 @@ static bool quant_conv1d_packed_op(
                 }
             }
 
-            for (int64_t o = out_start; o < out_end; ++o) {
+            for (int64_t o = out_start; o < out_end;
+                 o += use_q4_dot ? q4_dot->weight_rows : 1) {
+                const int output_rows = use_q4_dot
+                    ? static_cast<int>(std::min<int64_t>(q4_dot->weight_rows, out_end - o)) : 1;
                 const char* source_weight =
                     static_cast<const char*>(weight->data) +
                     o * weight->nb[1];
@@ -1928,7 +2133,13 @@ static bool quant_conv1d_packed_op(
                     q4_dot->unpack_weight(source_weight,
                         p->cached_values ? p->cached_values + o * packed.elements : nullptr,
                         p->cached_scales ? p->cached_scales + o * (packed.elements / 32) : nullptr);
-                    q4_dot->calculate(tile_count);
+                    if (output_rows == 2) {
+                        q4_dot->unpack_weight(source_weight + weight->nb[1],
+                            p->cached_values ? p->cached_values + (o + 1) * packed.elements : nullptr,
+                            p->cached_scales ? p->cached_scales + (o + 1) * (packed.elements / 32) : nullptr,
+                            0, q4_dot->blocks, q4_dot->blocks);
+                    }
+                    q4_dot->calculate(tile_count, output_rows);
                 } else {
                     std::memcpy(
                         weight_row.data(),
@@ -1939,10 +2150,24 @@ static bool quant_conv1d_packed_op(
                 const uint32_t write_started = use_q4_dot ? runtime_now_cycles() : 0;
 #endif
                 if (use_q4_dot) {
-                    q4_dot->write_results(
-                        dst_data + tile_start * dst->nb[0] + o * dst->nb[1] + b * dst->nb[2],
-                        dst->nb[0], tile_count,
-                        bias != nullptr ? bias_values.data() + o - out_start : nullptr);
+                    for (int column = 0; column < output_rows; ++column) {
+#if INFLECT_PROFILE_VOCODER_OPS
+                        const uint32_t finish_started = profile_sano ? runtime_now_cycles() : 0;
+#endif
+                        q4_dot->finish_results(tile_count, tile_start, o + column, b, p->epilogue,
+                            bias != nullptr ? bias_values.data() + o + column - out_start : nullptr,
+                            1, column);
+#if INFLECT_PROFILE_VOCODER_OPS
+                        const uint32_t store_started = profile_sano ? runtime_now_cycles() : 0;
+                        if (profile_sano) epilogue_cycles += static_cast<uint32_t>(store_started - finish_started);
+#endif
+                        q4_dot->write_results(
+                            dst_data + tile_start * dst->nb[0] + (o + column) * dst->nb[1] + b * dst->nb[2],
+                            dst->nb[0], tile_count, nullptr, column);
+#if INFLECT_PROFILE_VOCODER_OPS
+                        if (profile_sano) store_cycles += static_cast<uint32_t>(runtime_now_cycles() - store_started);
+#endif
+                    }
                 } else for (int tile = 0;
                      tile < tile_count;
                      ++tile) {
@@ -1988,6 +2213,25 @@ static bool quant_conv1d_packed_op(
     }
 #if INFLECT_PROFILE_VOCODER_OPS
     if (use_q4_dot) {
+        if (profile_sano) {
+            SanoPackedShape shape;
+            shape.label = p->profile_label;
+            shape.kernel = p->kernel_size;
+            shape.dilation = p->dilation;
+            shape.in_channels = static_cast<int>(in_ch);
+            shape.out_channels = static_cast<int>(out_ch);
+            shape.tile = time_tile;
+            shape.panel = input_panel.enabled;
+            shape.cached_weight = p->cached_values != nullptr;
+            shape.calls = 1;
+            shape.gather = q4_dot->input_gather_cycles;
+            shape.quant = q4_dot->input_quant_cycles;
+            shape.unpack = q4_dot->q4_unpack_cycles;
+            shape.dot = q4_dot->s8_dot_cycles + q4_dot->scale_reduce_cycles;
+            shape.epilogue = epilogue_cycles;
+            shape.store = store_cycles;
+            sano_profile_add_shape(shape);
+        }
         vocode_profile_add_packed(
             q4_dot->input_gather_cycles,
             q4_dot->reused_input_blocks,
@@ -2112,11 +2356,13 @@ static bool quant_conv1d_resblock_im2col_op(
     return true;
 }
 
-static void quant_conv1d_op(
+static void quant_conv1d_range_op(
     ggml_tensor* dst,
     int ith,
     int nth,
-    void* userdata
+    void* userdata,
+    int64_t range_first = -1,
+    int64_t range_last = -1
 ) {
     const uint32_t op_start_ms = now_ms();
     const auto* p = static_cast<const VocoderQuantConv1dOpData*>(userdata);
@@ -2142,15 +2388,13 @@ static void quant_conv1d_op(
 
 #if defined(INFLECT_LOW_MEMORY)
     if (quant_conv1d_packed_op(
-            dst, ith, nth, p, x, weight, bias)) {
-        conv_epilogue_range(dst, p->epilogue, ith, nth, true);
-        const uint64_t out_start =
-            (static_cast<uint64_t>(out_ch) * ith) / nth;
-        const uint64_t out_end =
-            (static_cast<uint64_t>(out_ch) * (ith + 1)) / nth;
+            dst, ith, nth, p, x, weight, bias, range_first, range_last)) {
+        if (weight->type != GGML_TYPE_Q4_0 || !runtime_has_s8_dot_blocks_32())
+            conv_epilogue_range(dst, p->epilogue, ith, nth, true, range_first, range_last);
+        const int64_t first = range_first >= 0 ? range_first : T * ith / nth;
+        const int64_t last = range_last >= 0 ? range_last : T * (ith + 1) / nth;
         const uint64_t outputs =
-            static_cast<uint64_t>(T) *
-            (out_end - out_start) *
+            static_cast<uint64_t>(last - first) * out_ch *
             static_cast<uint64_t>(batch);
         const uint64_t macs =
             outputs *
@@ -2163,9 +2407,11 @@ static void quant_conv1d_op(
             macs);
         return;
     }
+    if (p->reuse) p->reuse->packed_failed.store(true, std::memory_order_relaxed);
 #endif
 
-    if (p->stride == 1 && is_resblock_conv_label(p->profile_label)
+    if (p->input_negative_slope < 0.0f && p->stride == 1 &&
+        is_resblock_conv_label(p->profile_label)
 #if defined(INFLECT_LOW_MEMORY)
         // Allocation failures must retain the packed kernel's time ownership.
         // The legacy im2col fallback partitions output channels instead.
@@ -2212,8 +2458,8 @@ static void quant_conv1d_op(
 
     const int64_t o_start = 0;
     const int64_t o_end = out_ch;
-    const int64_t t_start = T * ith / nth;
-    const int64_t t_end = T * (ith + 1) / nth;
+    const int64_t t_start = range_first >= 0 ? range_first : T * ith / nth;
+    const int64_t t_end = range_last >= 0 ? range_last : T * (ith + 1) / nth;
     for (int64_t o = o_start; o < o_end; o++) {
         const char* row_ptr = static_cast<const char*>(weight->data) + o * weight->nb[1];
         traits->to_float(row_ptr, weight_row.data(), weight->ne[0]);
@@ -2229,9 +2475,29 @@ static void quant_conv1d_op(
                     }
                     const char* x_row = x_data + src_t * x->nb[0] + b * x->nb[2];
                     const auto* x_f = reinterpret_cast<const float*>(x_row);
-                    v += dot_f32_strided(x_f, (int)(x->nb[1] / sizeof(float)),
-                                         weight_row.data() + k, p->kernel_size,
-                                         (int)in_ch);
+                    if (p->input_negative_slope < 0.0f) {
+                        v += dot_f32_strided(x_f, (int)(x->nb[1] / sizeof(float)),
+                                             weight_row.data() + k, p->kernel_size,
+                                             (int)in_ch);
+                    } else {
+                        // Allocation/format fallback must consume the same
+                        // activated input without allocating a full tensor.
+                        const int step = static_cast<int>(x->nb[1] / sizeof(float));
+                        const float* w = weight_row.data() + k;
+                        const float slope = p->input_negative_slope;
+                        float partial = 0.0f;
+                        int64_t c = 0;
+                        for (; c + 3 < in_ch; c += 4) {
+                            partial +=
+                                conv_input_value(x_f[c * step], slope) * w[c * p->kernel_size] +
+                                conv_input_value(x_f[(c + 1) * step], slope) * w[(c + 1) * p->kernel_size] +
+                                conv_input_value(x_f[(c + 2) * step], slope) * w[(c + 2) * p->kernel_size] +
+                                conv_input_value(x_f[(c + 3) * step], slope) * w[(c + 3) * p->kernel_size];
+                        }
+                        for (; c < in_ch; ++c)
+                            partial += conv_input_value(x_f[c * step], slope) * w[c * p->kernel_size];
+                        v += partial;
+                    }
                 }
                 *reinterpret_cast<float*>(dst_data + t * dst->nb[0] + o * dst->nb[1] + b * dst->nb[2]) = v;
 #if defined(INFLECT_LOW_MEMORY)
@@ -2240,10 +2506,38 @@ static void quant_conv1d_op(
             }
         }
     }
-    conv_epilogue_range(dst, p->epilogue, ith, nth, true);
+    conv_epilogue_range(dst, p->epilogue, ith, nth, true, range_first, range_last);
     const uint64_t outputs = (uint64_t)(o_end - o_start) * (uint64_t)(t_end - t_start) * (uint64_t)batch;
     const uint64_t macs = outputs * (uint64_t)p->kernel_size * (uint64_t)in_ch;
     vocode_profile_add_conv1d(p->profile_label, now_ms() - op_start_ms, outputs, macs);
+}
+
+static void quant_conv1d_op(ggml_tensor* dst, int ith, int nth, void* userdata) {
+    const auto* p = static_cast<const VocoderQuantConv1dOpData*>(userdata);
+    auto* reuse = p->reuse;
+    if (!reuse) {
+        quant_conv1d_range_op(dst, ith, nth, userdata);
+        return;
+    }
+    GGML_ASSERT(dst->ne[2] == 1 && dst->nb[0] == sizeof(float));
+    const int64_t cached = reuse->read_last - reuse->read_first;
+    const int64_t copy_first = reuse->read_first + cached * ith / nth;
+    const int64_t copy_last = reuse->read_first + cached * (ith + 1) / nth;
+    reuse->restore(dst, copy_first, copy_last);
+    reuse->capture(dst, copy_first, copy_last);
+
+    // Balance the uncached positions across both cores. Merely skipping the
+    // prefix on core 0 would leave core 1 doing its original amount of work.
+    const int64_t pending = dst->ne[0] - cached;
+    const int64_t first = pending * ith / nth;
+    const int64_t last = pending * (ith + 1) / nth;
+    auto compute = [&](int64_t begin, int64_t end) {
+        if (begin >= end) return;
+        quant_conv1d_range_op(dst, ith, nth, userdata, begin, end);
+        reuse->capture(dst, begin, end);
+    };
+    compute(first, std::min(last, reuse->read_first));
+    compute(std::max(first, reuse->read_first) + cached, last + cached);
 }
 
 static ggml_tensor* add_channel_bias(ggml_context* gctx, ggml_tensor* x, ggml_tensor* bias) {
@@ -2479,7 +2773,7 @@ static bool quant_conv_transpose_phase_op(
     for (int phase = 0; phase < p->stride; ++phase) {
         const int leading = phase * channels % 32;
         const int tap_blocks = (leading + channels + 31) / 32;
-        if (!dot->init(taps * tap_blocks * 32, tile_capacity, true)) return false;
+        if (!dot->init(taps * tap_blocks * 32, tile_capacity, true, true)) return false;
         std::fill(values, values + tap_blocks * 32, 0.0f);
         const int64_t first = group +
             (phase - (group + p->crop_left) % p->stride + p->stride) % p->stride;
@@ -2531,22 +2825,32 @@ static bool quant_conv_transpose_phase_op(
                 const uint64_t quant = dot->input_quant_cycles + sources->input_quant_cycles - quant_before;
                 dot->input_gather_cycles += elapsed > quant ? elapsed - quant : 0;
 #endif
-                for (int64_t out = 0; out < dst->ne[1]; ++out) {
+                for (int64_t out = 0; out < dst->ne[1]; out += dot->weight_rows) {
+                    const int output_rows = static_cast<int>(
+                        std::min<int64_t>(dot->weight_rows, dst->ne[1] - out));
                     const char* weight_row = static_cast<const char*>(weight->data) + out * weight->nb[1];
                     const int8_t* cached_values = p->cached_values ? p->cached_values + out * full_elements : nullptr;
                     const float* cached_scales = p->cached_scales ? p->cached_scales + out * (full_elements / 32) : nullptr;
-                    for (int tap = 0; tap < taps; ++tap) {
-                        const int original_block = (phase + tap * p->stride) * channels / 32;
-                        dot->unpack_weight(weight_row, cached_values, cached_scales,
-                                           original_block, tap_blocks, tap * tap_blocks);
+                    for (int column = 0; column < output_rows; ++column) {
+                        for (int tap = 0; tap < taps; ++tap) {
+                            const int original_block = (phase + tap * p->stride) * channels / 32;
+                            dot->unpack_weight(weight_row + column * weight->nb[1],
+                                cached_values ? cached_values + column * full_elements : nullptr,
+                                cached_scales ? cached_scales + column * (full_elements / 32) : nullptr,
+                                original_block, tap_blocks, column * dot->blocks + tap * tap_blocks);
+                        }
                     }
-                    dot->calculate(count);
+                    dot->calculate(count, output_rows);
 #if INFLECT_PROFILE_VOCODER_OPS
                     const uint32_t write_started = runtime_now_cycles();
 #endif
-                    char* output = static_cast<char*>(dst->data) + batch * dst->nb[2] + out * dst->nb[1] +
-                        (first + start * p->stride) * dst->nb[0];
-                    dot->write_results(output, p->stride * dst->nb[0], count);
+                    for (int column = 0; column < output_rows; ++column) {
+                        char* output = static_cast<char*>(dst->data) + batch * dst->nb[2] +
+                            (out + column) * dst->nb[1] + (first + start * p->stride) * dst->nb[0];
+                        dot->finish_results(count, first + start * p->stride, out + column, batch,
+                            p->epilogue, nullptr, p->stride, column);
+                        dot->write_results(output, p->stride * dst->nb[0], count, nullptr, column);
+                    }
 #if INFLECT_PROFILE_VOCODER_OPS
                     output_write_cycles += static_cast<uint32_t>(runtime_now_cycles() - write_started);
 #endif
@@ -2944,6 +3248,9 @@ static bool quant_conv_transpose1d_packed_op(
             q4_dot->profiled_zero_input_values);
     }
 #endif
+    // The compact phase path finishes its internal result strips itself.
+    // Other packed formats retain the existing bounded output pass.
+    conv_epilogue_range(dst, p->epilogue, ith, nth, true);
     return true;
 }
 #endif
@@ -2972,7 +3279,6 @@ static void quant_conv_transpose1d_op(
 #if defined(INFLECT_LOW_MEMORY)
     if (quant_conv_transpose1d_packed_op(
             dst, ith, nth, p, x, weight)) {
-        conv_epilogue_range(dst, p->epilogue, ith, nth, true);
         const uint64_t out_start =
             (static_cast<uint64_t>(out_ch) * ith) / nth;
         const uint64_t out_end =
@@ -3338,9 +3644,17 @@ ggml_tensor* conv1d(
             input_negative_slope);
     }
 #endif
-    // Keep existing bounded MCU packing and non-Q8/F16 fallback arithmetic.
-    if (input_negative_slope >= 0.0f)
+    // MCU quantized paths apply LeakyReLU while staging/packing input.
+    // Native floating paths retain their existing activation and rounding.
+#if defined(INFLECT_LOW_MEMORY)
+    const bool fuse_input = ggml_is_quantized(weight->type);
+#else
+    const bool fuse_input = false;
+#endif
+    if (input_negative_slope >= 0.0f && !fuse_input) {
         input = ggml_leaky_relu(ctx, input, input_negative_slope, false);
+        input_negative_slope = -1.0f;
+    }
 #if defined(INFLECT_LOW_MEMORY)
     VocoderConvEpilogue finish = epilogue;
     finish.bias = nullptr; // Existing custom Conv1D already applies its bias.
@@ -3361,6 +3675,7 @@ ggml_tensor* conv1d(
         true, op_data, profile_label);
     if (ggml_is_quantized(weight->type)) {
         op_data.back().epilogue = finish;
+        op_data.back().input_negative_slope = input_negative_slope;
         conv_epilogue_dependencies(result, finish);
         if (active_weight_cache)
             active_weight_cache->get(weight, op_data.back().cached_values, op_data.back().cached_scales);
@@ -3724,6 +4039,76 @@ bool VocoderModel::load_post_stage(ModelLoader& loader) {
 // Snake activation: x + sin²(α·x) / α
 // ═════════════════════════════════════════════════════════════════════════
 
+static void snake_activation_op(ggml_tensor* dst, int ith, int nth, void*) {
+    const ggml_tensor* input = dst->src[0];
+    const ggml_tensor* alpha = dst->src[1];
+    constexpr int strip = 128;
+    const int64_t strips = (dst->ne[0] + strip - 1) / strip;
+    const int64_t jobs = strips * dst->ne[1] * dst->ne[2];
+    for (int64_t job = jobs * ith / nth; job < jobs * (ith + 1) / nth; ++job) {
+        const int64_t time = job % strips * strip;
+        const int64_t channel = job / strips % dst->ne[1];
+        const int64_t batch = job / strips / dst->ne[1];
+        const int count = static_cast<int>(std::min<int64_t>(strip, dst->ne[0] - time));
+        const float a = tensor_get_f32(alpha, 0, channel);
+        const char* source = static_cast<const char*>(input->data) +
+            time * input->nb[0] + channel * input->nb[1] + batch * input->nb[2];
+        auto* output = reinterpret_cast<float*>(static_cast<char*>(dst->data) +
+            time * dst->nb[0] + channel * dst->nb[1] + batch * dst->nb[2]);
+        for (int t = 0; t < count; ++t, source += input->nb[0]) {
+            const float x = *reinterpret_cast<const float*>(source);
+            const float sine = ::sinf(a * x);
+            // Preserve the rounding points of the original square and divide
+            // nodes while eliminating their utterance-sized intermediates.
+            volatile float square = sine * sine;
+            volatile float term = square / a;
+            output[t] = x + term;
+        }
+#if defined(INFLECT_LOW_MEMORY)
+        runtime_cooperate();
+#endif
+    }
+}
+
+// Inflect's historical bias selection differs between quantized host graphs
+// and MCU graphs. Keep that selection, and retain native floating convolution
+// rounding on the MCU, while sharing Sano's packed kernels and epilogues.
+static ggml_tensor* inflect_conv1d(
+    ggml_context* ctx, ggml_tensor* weight, ggml_tensor* bias, ggml_tensor* input,
+    int kernel, int stride, int padding, int dilation, bool optional_biases,
+    std::vector<VocoderQuantConv1dOpData>& ops, const char* label,
+    const VocoderConvEpilogue& epilogue = {}, float input_negative_slope = -1.0f) {
+#if defined(INFLECT_LOW_MEMORY)
+    if (!ggml_is_quantized(weight->type)) {
+        if (input_negative_slope >= 0.0f)
+            input = ggml_leaky_relu(ctx, input, input_negative_slope, false);
+        auto* result = conv1d_vocoder(ctx, weight, bias, input, kernel, stride,
+            padding, dilation, optional_biases, ops, label);
+        return conv_epilogue_graph(ctx, result, ops, epilogue);
+    }
+#else
+    if (ggml_is_quantized(weight->type) && !optional_biases) bias = nullptr;
+#endif
+    return packed_conv::conv1d(ctx, weight, bias, input, kernel, stride,
+        padding, dilation, ops, label, epilogue, input_negative_slope);
+}
+
+static ggml_tensor* inflect_conv_transpose1d(
+    ggml_context* ctx, ggml_tensor* weight, ggml_tensor* input,
+    int kernel, int stride, int padding,
+    std::vector<QuantConvTranspose1dOpData>& ops, const char* label,
+    const VocoderConvEpilogue& epilogue) {
+#if defined(INFLECT_LOW_MEMORY)
+    if (!ggml_is_quantized(weight->type)) {
+        auto* result = quant_or_f16_conv_transpose_1d(
+            ctx, weight, input, kernel, stride, padding, ops, label);
+        return conv_epilogue_graph(ctx, result, ops, epilogue);
+    }
+#endif
+    return packed_conv::conv_transpose1d(
+        ctx, weight, input, kernel, stride, padding, ops, label, epilogue);
+}
+
 ggml_tensor* VocoderModel::snake(
     ggml_context* gctx,
     ggml_tensor* x,
@@ -3735,19 +4120,12 @@ ggml_tensor* VocoderModel::snake(
     alpha = ggml_clamp(gctx, alpha, 1e-4f, 100.0f);
     alpha = channel_param_3d(gctx, alpha);
 
-    // α·x
-    ggml_tensor* ax = ggml_mul(gctx, x, alpha);
-
-    // sin²(α·x) = (1 - cos(2α·x)) / 2
-    // Using sin² directly: sin(ax)²
-    ggml_tensor* sin_ax = ggml_sin(gctx, ax);
-    ggml_tensor* sin_sq = ggml_sqr(gctx, sin_ax);
-
-    // sin²(α·x) / α
-    ggml_tensor* term = ggml_div(gctx, sin_sq, alpha);
-
-    // x + sin²(α·x) / α
-    return ggml_add(gctx, x, term);
+    // Keep GGML's exp/clamp for the small channel parameters. Fuse the five
+    // large-tensor operations into one parallel pass, without a scratch cache.
+    ggml_tensor* args[] = {x, alpha};
+    return ggml_custom_4d(gctx, GGML_TYPE_F32,
+        x->ne[0], x->ne[1], x->ne[2], x->ne[3], args, 2,
+        snake_activation_op, GGML_N_TASKS_MAX, nullptr);
 }
 
 // ═════════════════════════════════════════════════════════════════════════
@@ -3759,7 +4137,8 @@ ggml_tensor* VocoderModel::build_resblock(
     ggml_tensor* x,   // [T, ch, 1] — GGML conv1d input layout
     const ResBlockWeights& w,
     int kernel_size,
-    int max_depth
+    int max_depth,
+    const VocoderConvEpilogue& epilogue
 ) {
     // ResBlock1:
     //   for each (c1, c2, a1, a2) in zip(convs1, convs2, acts1, acts2):
@@ -3773,26 +4152,30 @@ ggml_tensor* VocoderModel::build_resblock(
         int pad2 = (K - 1) / 2; // dilation=1 for convs2
 
         // a1(x)
-        ggml_tensor* y = config_.activation == "snake"
+        const bool use_snake = config_.activation == "snake";
+        ggml_tensor* y = use_snake
                              ? snake(gctx, x, w.acts1_alpha[i])
-                             : ggml_leaky_relu(gctx, x, 0.1f, false);
+                             : x;
         // c1(y) — dilated conv
-        y = conv1d_vocoder(gctx, w.convs1_w[i], w.convs1_b[i],
+        y = inflect_conv1d(gctx, w.convs1_w[i], w.convs1_b[i],
                            y, K, 1, pad1, dilation,
                            config_.optional_biases,
-                           quant_conv1d_ops_, "resblock.convs1");
+                           quant_conv1d_ops_, "resblock.convs1",
+                           {}, use_snake ? -1.0f : 0.1f);
 
         // a2(y)
-        y = config_.activation == "snake"
+        y = use_snake
                 ? snake(gctx, y, w.acts2_alpha[i])
-                : ggml_leaky_relu(gctx, y, 0.1f, false);
+                : y;
         // c2(y) — dilation=1 conv
-        y = conv1d_vocoder(gctx, w.convs2_w[i], w.convs2_b[i],
+        VocoderConvEpilogue finish = i + 1 == depth ? epilogue : VocoderConvEpilogue{};
+        finish.residual = x;
+        y = inflect_conv1d(gctx, w.convs2_w[i], w.convs2_b[i],
                            y, K, 1, pad2, 1,
                            config_.optional_biases,
-                           quant_conv1d_ops_, "resblock.convs2");
-
-        x = ggml_add(gctx, x, y);
+                           quant_conv1d_ops_, "resblock.convs2",
+                           finish, use_snake ? -1.0f : 0.1f);
+        x = y;
     }
     return x;
 }
@@ -3847,7 +4230,7 @@ ggml_cgraph* VocoderModel::build_vocoder_graph(
     ggml_tensor* x = ggml_permute(gctx, mel, 1, 0, 2, 3); // [n_frames, n_mels, 1]
     x = ggml_cont(gctx, x);
 
-    x = conv1d_vocoder(gctx, weights_.conv_pre_w, weights_.conv_pre_b,
+    x = inflect_conv1d(gctx, weights_.conv_pre_w, weights_.conv_pre_b,
                        x, 7, 1, 3, 1,
                        config_.optional_biases,
                        quant_conv1d_ops_, "conv_pre");
@@ -3866,11 +4249,10 @@ ggml_cgraph* VocoderModel::build_vocoder_graph(
         // Transposed conv: upsampling
         // ggml_conv_transpose_1d(ctx, kernel, input, stride, padding, dilation)
         // This GGML revision only supports p0=0 and d0=1 for conv_transpose_1d.
-        x = quant_or_f16_conv_transpose_1d(gctx, weights_.ups_w[i], x, K, rate, pad,
-                                           quant_conv_transpose_ops_, "upsample");
-        if (config_.optional_biases && weights_.ups_b[i] != nullptr) {
-            x = add_channel_bias(gctx, x, weights_.ups_b[i]);
-        }
+        VocoderConvEpilogue up_finish;
+        up_finish.bias = config_.optional_biases ? weights_.ups_b[i] : nullptr;
+        x = inflect_conv_transpose1d(gctx, weights_.ups_w[i], x, K, rate, pad,
+                                    quant_conv_transpose_ops_, "upsample", up_finish);
         capture("vocoder_upsample_" + std::to_string(i), x);
 
         // Residual blocks (sum and average)
@@ -3878,29 +4260,38 @@ ggml_cgraph* VocoderModel::build_vocoder_graph(
         for (int j = 0; j < active_res; j++) {
             int rb_idx = i * n_res + j;
             int rb_kernel = config_.resblock_kernel_sizes[j];
-            ggml_tensor* rb_out = build_resblock(gctx, x, weights_.resblocks[rb_idx], rb_kernel, active_depth);
+            VocoderConvEpilogue bank_finish;
+            if (!capture_debug) {
+                bank_finish.accumulation = xs;
+                if (j + 1 == active_res) bank_finish.output_scale = 1.0f / active_res;
+            }
+            ggml_tensor* rb_out = build_resblock(gctx, x, weights_.resblocks[rb_idx],
+                rb_kernel, active_depth, bank_finish);
             capture("vocoder_resblock_" + std::to_string(i) + "_" + std::to_string(j), rb_out);
-            if (j == 0) {
+            if (j == 0 || !capture_debug) {
                 xs = rb_out;
             } else {
                 xs = ggml_add(gctx, xs, rb_out);
             }
         }
-        x = ggml_scale(gctx, xs, 1.0f / active_res);
+        x = capture_debug ? ggml_scale(gctx, xs, 1.0f / active_res) : xs;
         capture("vocoder_resblock_avg_" + std::to_string(i), x);
     }
 
     // ── Post ────────────────────────────────────────────────────────
-    x = config_.activation == "snake"
-            ? snake(gctx, x, weights_.post_act_alpha)
-            : ggml_leaky_relu(gctx, x, 0.01f, false);
+    const bool use_snake = config_.activation == "snake";
+    if (use_snake) x = snake(gctx, x, weights_.post_act_alpha);
+    else if (capture_debug) x = ggml_leaky_relu(gctx, x, 0.01f, false);
     capture("vocoder_post_activation", x);
-    x = conv1d_vocoder(gctx, weights_.conv_post_w, weights_.conv_post_b,
+    VocoderConvEpilogue post_finish;
+    if (!capture_debug) post_finish.activation = VocoderActivation::Tanh;
+    x = inflect_conv1d(gctx, weights_.conv_post_w, weights_.conv_post_b,
                        x, 7, 1, 3, 1,
                        config_.optional_biases,
-                       quant_conv1d_ops_, "conv_post");
+                       quant_conv1d_ops_, "conv_post", post_finish,
+                       !use_snake && !capture_debug ? 0.01f : -1.0f);
     capture("vocoder_conv_post", x);
-    x = ggml_tanh(gctx, x);
+    if (capture_debug) x = ggml_tanh(gctx, x);
     capture("vocoder_tanh", x);
 
     // ── Build graph ─────────────────────────────────────────────────
@@ -4010,7 +4401,7 @@ std::vector<float> VocoderModel::run_pre_stage(
     ggml_tensor* x =
         ggml_cont(gctx, ggml_permute(
             gctx, input, 1, 0, 2, 3));
-    x = conv1d_vocoder(
+    x = inflect_conv1d(
         gctx,
         weights_.conv_pre_w,
         weights_.conv_pre_b,
@@ -4044,148 +4435,163 @@ std::vector<float> VocoderModel::run_pre_stage(
     return output;
 }
 
+// Only one window shape is retained. Free its graph before changing the
+// member op-data vectors or releasing the current stage's weights.
+struct VocoderWindowGraph {
+    ggml_context* ctx = nullptr;
+    ggml_gallocr_t allocator = nullptr;
+    ggml_cgraph* graph = nullptr;
+    ggml_tensor* input = nullptr;
+    ggml_tensor* output = nullptr;
+    ~VocoderWindowGraph() { clear(); }
+    void clear() {
+        if (allocator) ggml_gallocr_free(allocator);
+        if (ctx) ggml_free(ctx);
+        ctx = nullptr;
+        allocator = nullptr;
+        graph = nullptr;
+        input = output = nullptr;
+    }
+};
+
+ggml_cgraph* VocoderModel::build_upsample_stage_graph(
+    ggml_context* ctx, ggml_tensor* input, int stage, ggml_tensor*& output
+) {
+    constexpr int active_depth = 3;
+    const int n_res = static_cast<int>(config_.resblock_kernel_sizes.size());
+    const int active_res = std::min(n_res, 3);
+    if (active_res == 0) return nullptr;
+    quant_conv1d_ops_.clear();
+    quant_conv1d_ops_.reserve(static_cast<size_t>(active_res) * active_depth * 2);
+    quant_conv_transpose_ops_.clear();
+    quant_conv_transpose_ops_.reserve(1);
+
+    ggml_set_input(input);
+    ggml_tensor* x = ggml_leaky_relu(ctx, input, 0.1f, true);
+    const int rate = config_.upsample_rates[stage];
+    const int kernel = config_.upsample_kernel_sizes[stage];
+    VocoderConvEpilogue up_finish;
+    up_finish.bias = config_.optional_biases ? weights_.ups_b[stage] : nullptr;
+    x = inflect_conv_transpose1d(ctx, weights_.ups_w[stage], x, kernel, rate,
+        (kernel - rate) / 2, quant_conv_transpose_ops_, "upsample", up_finish);
+
+    ggml_tensor* sum = nullptr;
+    for (int branch = 0; branch < active_res; ++branch) {
+        VocoderConvEpilogue finish;
+        finish.accumulation = sum;
+        if (branch + 1 == active_res) finish.output_scale = 1.0f / active_res;
+        sum = build_resblock(ctx, x, weights_.resblocks[stage * n_res + branch],
+            config_.resblock_kernel_sizes[branch], active_depth, finish);
+    }
+    output = sum;
+    ggml_set_name(output, "vocoder_staged_upsample");
+    ggml_set_output(output);
+    ggml_cgraph* graph = ggml_new_graph_custom(ctx, 512, false);
+    ggml_build_forward_expand(graph, output);
+    return graph;
+}
+
 std::vector<float> VocoderModel::run_upsample_stage(
     std::vector<float>& input_data,
     int input_frames,
     int stage,
     ggml_backend_t backend
 ) {
-    const int n_ups =
-        static_cast<int>(config_.upsample_rates.size());
-    const int n_res =
-        static_cast<int>(config_.resblock_kernel_sizes.size());
-    if (stage < 0 || stage >= n_ups ||
-        input_frames <= 0) {
-        return {};
-    }
+    const int n_ups = static_cast<int>(config_.upsample_rates.size());
+    const int n_res = static_cast<int>(config_.resblock_kernel_sizes.size());
+    if (stage < 0 || stage >= n_ups || input_frames <= 0) return {};
+    const int input_channels = config_.upsample_initial_channel >> stage;
+    const int output_channels = config_.upsample_initial_channel >> (stage + 1);
+    if (input_channels <= 0 || output_channels <= 0 || !weights_.ups_w[stage] ||
+        input_data.size() != static_cast<size_t>(input_frames) * input_channels) return {};
 
     int full_stage_limit = 48;
-    for (int prior = 0; prior < stage; ++prior) {
+    for (int prior = 0; prior < stage; ++prior)
         full_stage_limit *= config_.upsample_rates[prior];
-    }
     if (input_frames <= full_stage_limit) {
-        return run_upsample_stage_once(
-            input_data,
-            input_frames,
-            stage,
-            backend,
-            true);
+        // Preserve the full-stage path's early release of its consumed input.
+        return run_upsample_stage_once(input_data, input_frames, stage, backend, true);
     }
 
-    static constexpr int core_frames[] = {
-        32, 64, 128, 256,
-    };
+    static constexpr int core_frames[] = {32, 64, 128, 256};
+    const int core = core_frames[std::min(stage, 3)];
     int output_radius = 0;
-    for (int branch = 0; branch < std::min(n_res, 3);
-         ++branch) {
-        const int kernel =
-            config_.resblock_kernel_sizes[branch];
+    for (int branch = 0; branch < std::min(n_res, 3); ++branch) {
+        const int kernel = config_.resblock_kernel_sizes[branch];
         int branch_radius = 0;
         for (int depth = 0; depth < 3; ++depth) {
-            const auto& dilations =
-                config_.resblock_dilation_sizes[
-                    depth %
-                    config_.resblock_dilation_sizes.size()];
-            const int dilation = dilations[depth];
-            branch_radius +=
-                ((kernel - 1) / 2) * (dilation + 1);
+            const auto& dilations = config_.resblock_dilation_sizes[
+                depth % config_.resblock_dilation_sizes.size()];
+            branch_radius += ((kernel - 1) / 2) * (dilations[depth] + 1);
         }
-        output_radius =
-            std::max(output_radius, branch_radius);
+        output_radius = std::max(output_radius, branch_radius);
     }
 
     const int rate = config_.upsample_rates[stage];
-    const int kernel =
-        config_.upsample_kernel_sizes[stage];
-    const int input_halo =
-        (output_radius + kernel + rate - 1) / rate + 1;
-    const int input_channels =
-        config_.upsample_initial_channel >> stage;
-    const int output_channels =
-        config_.upsample_initial_channel >> (stage + 1);
+    const int kernel = config_.upsample_kernel_sizes[stage];
+    const int input_halo = (output_radius + kernel + rate - 1) / rate + 1;
     const int output_frames = input_frames * rate;
-    std::vector<float> output(
-        static_cast<size_t>(output_frames) *
-        output_channels);
-    std::vector<float> input_chunk;
+    std::vector<float> output(static_cast<size_t>(output_frames) * output_channels);
+    VocoderWindowGraph window;
+    const std::string label = "upsample_" + std::to_string(stage);
     const uint32_t started_at = now_ms();
     int chunk_count = 0;
-
-    for (int core_start = 0; core_start < input_frames;
-         core_start += core_frames[stage]) {
-        const int core_end =
-            std::min(
-                input_frames,
-                core_start + core_frames[stage]);
-        const int input_start =
-            std::max(0, core_start - input_halo);
-        const int input_end =
-            std::min(
-                input_frames,
-                core_end + input_halo);
-        const int chunk_input_frames =
-            input_end - input_start;
-        input_chunk.resize(
-            static_cast<size_t>(chunk_input_frames) *
-            input_channels);
-        for (int channel = 0;
-             channel < input_channels;
-             ++channel) {
-            std::copy_n(
-                input_data.data() +
-                    static_cast<size_t>(channel) *
-                        input_frames +
-                    input_start,
-                chunk_input_frames,
-                input_chunk.data() +
-                    static_cast<size_t>(channel) *
-                        chunk_input_frames);
+    for (int core_start = 0; core_start < input_frames;) {
+        runtime_cooperate();
+        if (runtime_cancelled()) return {};
+        int core_end = core_start + std::min(core, input_frames - core_start);
+        const int input_start = std::max(0, core_start - input_halo);
+        const int input_end = core_end + std::min(input_halo, input_frames - core_end);
+        // Once a window sees the real right boundary, its trailing samples
+        // are valid too; consume them without constructing a redundant tail.
+        if (input_end == input_frames) core_end = input_frames;
+        const int chunk_frames = input_end - input_start;
+        if (!window.ctx || window.input->ne[0] != chunk_frames) {
+            window.clear();
+            window.ctx = new_vocoder_stage_context();
+            if (!window.ctx) return {};
+            window.input = ggml_new_tensor_3d(window.ctx, GGML_TYPE_F32,
+                chunk_frames, input_channels, 1);
+            window.graph = build_upsample_stage_graph(
+                window.ctx, window.input, stage, window.output);
+            if (!window.graph) return {};
+            window.allocator = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+            if (!window.allocator || !reserve_and_alloc_graph(window.allocator, window.graph)) return {};
+            mem_trace_graph(label.c_str(), window.ctx, window.allocator);
+            mem_trace_top_graph_tensors(label.c_str(), window.graph);
+            if (window.output->ne[0] != static_cast<int64_t>(chunk_frames) * rate ||
+                window.output->ne[1] != output_channels ||
+                window.output->type != GGML_TYPE_F32 || !ggml_is_contiguous(window.output)) return {};
         }
-
-        std::vector<float> chunk_output =
-            run_upsample_stage_once(
-                input_chunk,
-                chunk_input_frames,
-                stage,
-                backend,
-                false);
-        const int chunk_output_frames =
-            chunk_input_frames * rate;
-        const int keep_start =
-            (core_start - input_start) * rate;
-        const int keep_frames =
-            (core_end - core_start) * rate;
-        if (chunk_output.size() !=
-            static_cast<size_t>(chunk_output_frames) *
-                output_channels) {
+        // Copy the channel slices directly into the reusable graph input.
+        for (int channel = 0; channel < input_channels; ++channel) {
+            ggml_backend_tensor_set(window.input,
+                input_data.data() + static_cast<size_t>(channel) * input_frames + input_start,
+                channel * window.input->nb[1], chunk_frames * sizeof(float));
+        }
+        const ggml_status status = ggml_backend_graph_compute(backend, window.graph);
+        if (status != GGML_STATUS_SUCCESS) {
+            std::fprintf(stderr, "[VocoderModel] staged %s stopped: %s\n",
+                label.c_str(), ggml_status_to_string(status));
             return {};
         }
-        for (int channel = 0;
-             channel < output_channels;
-             ++channel) {
-            std::copy_n(
-                chunk_output.data() +
-                    static_cast<size_t>(channel) *
-                        chunk_output_frames +
-                    keep_start,
-                keep_frames,
-                output.data() +
-                    static_cast<size_t>(channel) *
-                        output_frames +
-                    core_start * rate);
+        const int keep_start = (core_start - input_start) * rate;
+        const int keep_frames = (core_end - core_start) * rate;
+        for (int channel = 0; channel < output_channels; ++channel) {
+            ggml_backend_tensor_get(window.output,
+                output.data() + static_cast<size_t>(channel) * output_frames + core_start * rate,
+                channel * window.output->nb[1] + keep_start * sizeof(float),
+                keep_frames * sizeof(float));
         }
+        core_start = core_end;
         ++chunk_count;
     }
+    window.clear();
     std::vector<float>().swap(input_data);
     mem_release_to_os();
-    std::fprintf(
-        stderr,
-        "[VocoderModel] staged upsample_%d complete "
-        "values=%zu chunks=%d elapsed_ms=%u\n",
-        stage,
-        output.size(),
-        chunk_count,
-        static_cast<unsigned>(now_ms() - started_at));
+    std::fprintf(stderr,
+        "[VocoderModel] staged upsample_%d complete values=%zu chunks=%d elapsed_ms=%u\n",
+        stage, output.size(), chunk_count, static_cast<unsigned>(now_ms() - started_at));
     return output;
 }
 
@@ -4196,105 +4602,29 @@ std::vector<float> VocoderModel::run_upsample_stage_once(
     ggml_backend_t backend,
     bool log_completion
 ) {
-    const int n_ups =
-        static_cast<int>(config_.upsample_rates.size());
-    const int n_res =
-        static_cast<int>(config_.resblock_kernel_sizes.size());
-    if (stage < 0 || stage >= n_ups ||
-        input_frames <= 0) {
+    const int n_ups = static_cast<int>(config_.upsample_rates.size());
+    if (stage < 0 || stage >= n_ups || input_frames <= 0) return {};
+    const int input_channels = config_.upsample_initial_channel >> stage;
+    const int output_channels = config_.upsample_initial_channel >> (stage + 1);
+    if (input_channels <= 0 || output_channels <= 0 || !weights_.ups_w[stage] ||
+        input_data.size() != static_cast<size_t>(input_frames) * input_channels) return {};
+    ggml_context* ctx = new_vocoder_stage_context();
+    if (!ctx) return {};
+    ggml_tensor* input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, input_frames, input_channels, 1);
+    ggml_tensor* output = nullptr;
+    ggml_cgraph* graph = build_upsample_stage_graph(ctx, input, stage, output);
+    if (!graph) {
+        ggml_free(ctx);
         return {};
     }
-    const int input_channels =
-        config_.upsample_initial_channel >> stage;
-    const int output_channels =
-        config_.upsample_initial_channel >> (stage + 1);
-    if (input_channels <= 0 || output_channels <= 0 ||
-        input_data.size() !=
-            static_cast<size_t>(input_frames) *
-                input_channels ||
-        weights_.ups_w[stage] == nullptr) {
-        return {};
-    }
-
-    ggml_context* gctx = new_vocoder_stage_context();
-    if (gctx == nullptr) {
-        return {};
-    }
-    constexpr int active_depth = 3;
-    const int active_res = std::min(n_res, 3);
-    quant_conv1d_ops_.clear();
-    quant_conv1d_ops_.reserve(
-        static_cast<size_t>(active_res) *
-        active_depth * 2);
-    quant_conv_transpose_ops_.clear();
-    quant_conv_transpose_ops_.reserve(1);
-
-    ggml_tensor* input = ggml_new_tensor_3d(
-        gctx,
-        GGML_TYPE_F32,
-        input_frames,
-        input_channels,
-        1);
-    ggml_tensor* x =
-        ggml_leaky_relu(gctx, input, 0.1f, true);
-    const int rate = config_.upsample_rates[stage];
-    const int kernel = config_.upsample_kernel_sizes[stage];
-    const int crop = (kernel - rate) / 2;
-    x = quant_or_f16_conv_transpose_1d(
-        gctx,
-        weights_.ups_w[stage],
-        x,
-        kernel,
-        rate,
-        crop,
-        quant_conv_transpose_ops_,
-        "upsample");
-    if (config_.optional_biases &&
-        weights_.ups_b[stage] != nullptr) {
-        x = add_channel_bias(
-            gctx, x, weights_.ups_b[stage]);
-    }
-
-    ggml_tensor* sum = nullptr;
-    for (int branch = 0; branch < active_res; ++branch) {
-        const int rb_index = stage * n_res + branch;
-        ggml_tensor* branch_output = build_resblock(
-            gctx,
-            x,
-            weights_.resblocks[rb_index],
-            config_.resblock_kernel_sizes[branch],
-            active_depth);
-        sum = sum == nullptr
-                  ? branch_output
-                  : ggml_add_inplace(
-                        gctx, sum, branch_output);
-    }
-    x = ggml_scale_inplace(
-        gctx, sum, 1.0f / active_res);
-    ggml_set_name(x, "vocoder_staged_upsample");
-    ggml_set_output(x);
-    ggml_cgraph* graph =
-        ggml_new_graph_custom(gctx, 512, false);
-    ggml_build_forward_expand(graph, x);
-
     const float* source = input_data.data();
-    const size_t source_bytes =
-        input_data.size() * sizeof(float);
-    std::vector<float> output =
-        execute_vocoder_stage_graph(
-            gctx,
-            graph,
-            input,
-            source,
-            source_bytes,
-            &input_data,
-            x,
-            backend,
-            ("upsample_" + std::to_string(stage)).c_str(),
-            log_completion);
-    ggml_free(gctx);
+    const size_t source_bytes = input_data.size() * sizeof(float);
+    std::vector<float> result = execute_vocoder_stage_graph(
+        ctx, graph, input, source, source_bytes, &input_data, output, backend,
+        ("upsample_" + std::to_string(stage)).c_str(), log_completion);
+    ggml_free(ctx);
     mem_release_to_os();
-    return output;
+    return result;
 }
 
 std::vector<float> VocoderModel::run_post_stage(
@@ -4325,7 +4655,10 @@ std::vector<float> VocoderModel::run_post_stage(
         gctx, GGML_TYPE_F32, n_frames, channels, 1);
     ggml_tensor* x =
         ggml_leaky_relu(gctx, input, 0.01f, true);
-    x = conv1d_vocoder(
+    VocoderConvEpilogue finish;
+    const bool fused_tanh = ggml_is_quantized(weights_.conv_post_w->type);
+    if (fused_tanh) finish.activation = VocoderActivation::Tanh;
+    x = inflect_conv1d(
         gctx,
         weights_.conv_post_w,
         weights_.conv_post_b,
@@ -4336,8 +4669,11 @@ std::vector<float> VocoderModel::run_post_stage(
         1,
         config_.optional_biases,
         quant_conv1d_ops_,
-        "conv_post");
-    x = ggml_tanh_inplace(gctx, x);
+        "conv_post",
+        finish);
+    // The native floating convolution cannot fuse its epilogue. Preserve the
+    // staged path's in-place tanh instead of allocating another audio tensor.
+    if (!fused_tanh) x = ggml_tanh_inplace(gctx, x);
     ggml_set_name(x, "vocoder_staged_audio");
     ggml_set_output(x);
     ggml_cgraph* graph =
@@ -4486,10 +4822,10 @@ std::vector<float> VocoderModel::vocode(
 
     // Build graph
     quant_conv1d_ops_.clear();
-    size_t n_conv1d_ops = 2; // pre + post
-    for (const auto& dilations : config_.resblock_dilation_sizes) {
-        n_conv1d_ops += config_.upsample_rates.size() * dilations.size() * 2;
-    }
+    // All custom nodes retain pointers into this vector. Reserve for the
+    // executed branches/depth, independently of the dilation-table shape.
+    const size_t n_conv1d_ops = 2 + config_.upsample_rates.size() *
+        std::min<size_t>(config_.resblock_kernel_sizes.size(), 3) * 3 * 2;
     quant_conv1d_ops_.reserve(n_conv1d_ops);
     quant_conv_transpose_ops_.clear();
     quant_conv_transpose_ops_.reserve(config_.upsample_rates.size());

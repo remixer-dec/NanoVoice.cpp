@@ -1,14 +1,21 @@
 #include "sano_piper_decoder.h"
 
 #include "memory_trace.h"
+#include "sano_chunk_reuse.h"
 
 #include "../ggml/include/ggml-alloc.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
+#include <limits>
 #include <new>
 #include <string>
 #include <utility>
+
+#ifndef INFLECT_SANO_DECODER_ACTIVATION_BYTES
+#define INFLECT_SANO_DECODER_ACTIVATION_BYTES 0
+#endif
 
 namespace inflect {
 namespace {
@@ -16,6 +23,121 @@ namespace {
 constexpr int kBankKernels[3] = {3, 5, 7};
 constexpr int kBankDilations1[3] = {1, 2, 3};
 constexpr int kBankDilations2[3] = {2, 6, 12};
+
+int stage_radius(const SanoPiperConfig& config, int stage) {
+    int radius = 0;
+    for (int branch = 0; branch < 3; ++branch) {
+        if (config.branch_enabled(stage, branch)) {
+            radius = std::max(radius, (kBankKernels[branch] / 2) *
+                (kBankDilations1[branch] + kBankDilations2[branch]));
+        }
+    }
+    return radius;
+}
+
+int post_radius(const SanoPiperConfig& config) {
+    int radius = config.decoder_post_kernel / 2;
+    if (config.post_filter_channels > 0) {
+        radius += config.post_filter_kernel - 1;
+        for (int layer = 0; layer < config.post_filter_layers; ++layer)
+            radius += layer + 2;
+    }
+    return radius;
+}
+
+struct DecoderSpan {
+    int begin;
+    int end;
+    int size() const { return end - begin; }
+};
+
+// Outputs of pre, up0, up1, up2 and post, in their own temporal units.
+// Back-propagating context lets each stage discard its excess halo before
+// the next upsample amplifies both its memory and its compute cost.
+struct DecoderGeometry {
+    std::array<int, 5> scale{{1, 1, 1, 1, 1}};
+    std::array<int, 5> halo{};
+    std::array<int, 5> channels;
+
+    explicit DecoderGeometry(const SanoPiperConfig& config)
+        : channels{{config.decoder_channels[0], config.decoder_channels[1],
+                    config.decoder_channels[2], config.decoder_channels[3], 1}} {
+        for (int stage = 0; stage < 3; ++stage)
+            scale[stage + 1] = scale[stage] * config.decoder_up_strides[stage];
+        scale[4] = scale[3];
+        halo[3] = post_radius(config);
+        for (int stage = 2; stage >= 0; --stage) {
+            const int rate = config.decoder_up_strides[stage];
+            halo[stage] = (halo[stage + 1] + stage_radius(config, stage) +
+                          config.decoder_up_kernels[stage] + rate - 1) / rate;
+        }
+    }
+
+    DecoderSpan span(int stage, int full_frames, int first_frame, int frames) const {
+        return {
+            static_cast<int>(std::max<int64_t>(0,
+                static_cast<int64_t>(first_frame) * scale[stage] - halo[stage])),
+            static_cast<int>(std::min<int64_t>(
+                static_cast<int64_t>(full_frames) * scale[stage],
+                static_cast<int64_t>(first_frame + frames) * scale[stage] + halo[stage]))
+        };
+    }
+
+    // Worst interior window: sentence boundaries can only reduce these spans.
+    // The borrowed full latent and retained mono audio are separate overheads.
+    uint64_t stage_pair_bytes(int frames) const {
+        uint64_t previous = 0, peak = 0;
+        for (int stage = 0; stage < 5; ++stage) {
+            const uint64_t next = (static_cast<uint64_t>(frames) * scale[stage] +
+                                   2ULL * halo[stage]) * channels[stage];
+            peak = std::max(peak, previous + next);
+            previous = next;
+        }
+        return peak * sizeof(float);
+    }
+
+    int core_frames(int frames, size_t budget) const {
+        int low = 1, high = frames;
+        while (low < high) {
+            const int mid = low + (high - low + 1) / 2;
+            if (stage_pair_bytes(mid) <= budget) low = mid;
+            else high = mid - 1;
+        }
+        return low;
+    }
+};
+
+#if defined(INFLECT_LOW_MEMORY)
+size_t decoder_activation_budget(int frames) {
+    const RuntimeConfig& runtime = runtime_config();
+    const size_t configured = runtime.sano_decoder_activation_bytes
+        ? runtime.sano_decoder_activation_bytes : INFLECT_SANO_DECODER_ACTIVATION_BYTES;
+    if (configured) return configured;
+
+    size_t free_bytes = 0, largest_block = 0;
+    if (!runtime.scratch_memory_info ||
+        !runtime.scratch_memory_info(ScratchMemoryKind::Psram, &free_bytes, &largest_block)) {
+        // Portable fallback for runtimes without a heap-query hook. ESP32
+        // supplies the hook and uses its live PSRAM measurements instead.
+        return 2 * 1024 * 1024;
+    }
+    const unsigned percent = std::max(1u, std::min(100u, runtime.sano_decoder_memory_percent));
+    const uint64_t audio_bytes = static_cast<uint64_t>(frames) *
+        SanoPiperConfig::kHopLength * sizeof(float);
+    // Existing latent/model allocations are already absent from free_bytes.
+    // Allow for retained mono audio and its eventual public-vector copy as
+    // well as the graph/cache workspace that is allocated during decoding.
+    const uint64_t reserve = runtime.sano_decoder_workspace_bytes + 2 * audio_bytes;
+    const uint64_t available = free_bytes > reserve ? free_bytes - reserve : 0;
+    const size_t budget = static_cast<size_t>(std::min(
+        available * percent / 100, static_cast<uint64_t>(largest_block) * percent / 100));
+    std::fprintf(stderr,
+        "[SanoMemory] auto_budget free=%zu largest=%zu reserve=%llu "
+        "percent=%u activation_bytes=%zu\n",
+        free_bytes, largest_block, static_cast<unsigned long long>(reserve), percent, budget);
+    return budget;
+}
+#endif
 
 bool valid_bias(const ggml_tensor* bias, int out_channels) {
     return bias != nullptr && bias->ne[0] == out_channels &&
@@ -153,13 +275,16 @@ ggml_tensor* build_residual_bank(
         ggml_tensor* value = activated;
         VocoderConvEpilogue first;
         first.residual = input;
+        first.simple_residual = true;
         value = packed_conv::conv1d(
             ctx, conv1_w, conv1_b, value, kernel, 1,
             kBankDilations1[branch] * (kernel / 2),
             kBankDilations1[branch], conv_ops, "sano.res.conv1", first);
+        conv_ops.back().sano_reuse_eligible = conv1_w->type == GGML_TYPE_Q4_0;
         ggml_tensor* y1 = value;
         VocoderConvEpilogue second;
         second.residual = y1;
+        second.simple_residual = true;
         second.accumulation = sum;
         if (active + 1 == config.branch_count(stage))
             second.output_scale = 1.0f / config.branch_count(stage);
@@ -167,6 +292,7 @@ ggml_tensor* build_residual_bank(
             ctx, conv2_w, conv2_b, value, kernel, 1,
             kBankDilations2[branch] * (kernel / 2),
             kBankDilations2[branch], conv_ops, "sano.res.conv2", second, 0.1f);
+        conv_ops.back().sano_reuse_eligible = conv2_w->type == GGML_TYPE_Q4_0;
         sum = value;
         ++active;
     }
@@ -295,7 +421,9 @@ SanoGraphOutput SanoPiperDecoder::run_stage(
     int offset,
     int input_frames,
     int stage,
-    ggml_backend_t backend
+    ggml_backend_t backend,
+    SanoChunkReuse* reuse,
+    int next_offset
 ) {
     SanoGraphOutput empty;
     if (stage < 0 || stage >= 3 || input_frames <= 0) return empty;
@@ -304,9 +432,24 @@ SanoGraphOutput SanoPiperDecoder::run_stage(
     if (!input)
         return empty;
     const std::string label = "sano.stage" + std::to_string(stage);
-    if (state.ctx && state.input->ne[0] == input_frames) {
-        return execute_stage(state.allocator, state.ctx, state.graph, state.input,
+    auto execute = [&]() -> SanoGraphOutput {
+        if (reuse) reuse->prepare(state.conv_ops, full_frames, offset, input_frames, next_offset);
+        auto result = execute_stage(state.allocator, state.ctx, state.graph, state.input,
             input, full_frames, offset, state.output, backend, label.c_str());
+        if (reuse && (!result.tensor || reuse->failed()) && !runtime_cancelled()) {
+            // Cache allocation must not prevent a graph that previously fit.
+            // A packed-kernel fallback also invalidates cached arithmetic;
+            // rerun the graph through the original path before returning it.
+            reuse->disable(state.conv_ops);
+            std::fprintf(stderr, "[SanoReuse] retrying %s without cache\n", label.c_str());
+            result = execute_stage(state.allocator, state.ctx, state.graph, state.input,
+                input, full_frames, offset, state.output, backend, label.c_str());
+        }
+        if (reuse && result.tensor) reuse->commit();
+        return result;
+    };
+    if (state.ctx && state.input->ne[0] == input_frames) {
+        return execute();
     }
     state.clear();
 
@@ -351,8 +494,7 @@ SanoGraphOutput SanoPiperDecoder::run_stage(
     state.output = value;
     state.conv_ops = std::move(conv_ops);
     state.transpose_ops = std::move(transpose_ops);
-    return execute_stage(state.allocator, ctx, graph, source, input,
-                         full_frames, offset, value, backend, label.c_str());
+    return execute();
 }
 
 SanoGraphOutput SanoPiperDecoder::run_post(
@@ -418,29 +560,110 @@ std::vector<float> SanoPiperDecoder::decode(
     ggml_backend_t backend,
     bool tiled
 ) {
-    if (frames <= 0 ||
+    if (frames <= 0 || frames > std::numeric_limits<int>::max() /
+                                   SanoPiperConfig::kHopLength ||
         latent.size() != static_cast<size_t>(frames) *
                              config_.acoustic_out_channels) {
         return {};
     }
 
+    SanoBuffer audio;
+#if defined(INFLECT_LOW_MEMORY)
+    const DecoderGeometry geometry(config_);
+    const size_t activation_budget = decoder_activation_budget(frames);
+    if (tiled && activation_budget == 0) {
+        std::fprintf(stderr, "[SanoMemory] insufficient PSRAM after decoder workspace reserve\n");
+        return {};
+    }
+    int core = geometry.core_frames(frames, activation_budget);
+    if (tiled && frames > core) {
+        const uint32_t started = runtime_now_ms();
+        std::fprintf(stderr,
+            "[SanoMemory] decoder windows frames=%d core=%d input_halo=%d "
+            "stage_pair_bytes=%llu progressive_crop=1\n",
+            frames, core, geometry.halo[0] + config_.decoder_pre_kernel / 2,
+            static_cast<unsigned long long>(geometry.stage_pair_bytes(core)));
+        if (!audio.allocate(static_cast<size_t>(frames) * SanoPiperConfig::kHopLength))
+            return {};
+        for (int start = 0; start < frames;) {
+            runtime_cooperate();
+            if (runtime_cancelled()) return {};
+            const int end = start + std::min(core, frames - start);
+            SanoBuffer window = decode_window(loader, latent.data(), frames, start,
+                end - start, backend, true, nullptr);
+            if (window.empty()) {
+                if (runtime_cancelled() || core == 1) return {};
+                // All window graphs and scratch have unwound. Retain the
+                // original latent and retry this same uncommitted interval.
+                loader.release_selected();
+                core = std::max(1, core / 2);
+                std::fprintf(stderr,
+                    "[SanoMemory] decoder window failed; retry frames=%d core=%d\n",
+                    start, core);
+                continue;
+            }
+            window.copy_to(
+                audio.data() + static_cast<size_t>(start) * SanoPiperConfig::kHopLength,
+                0,
+                static_cast<size_t>(end - start) * SanoPiperConfig::kHopLength);
+            start = end;
+            std::fprintf(stderr, "[SanoProgress] decoder.window frames=%d/%d elapsed_ms=%u\n",
+                start, frames, static_cast<unsigned>(runtime_now_ms() - started));
+        }
+    } else
+#endif
+    {
+        audio = decode_window(loader, latent.data(), frames, 0, frames, backend,
+                              tiled, &latent);
+    }
+    std::vector<float>().swap(latent);
+    if (audio.empty() || runtime_cancelled()) return {};
+    // All graphs, stage buffers and latent storage are gone before the public
+    // vector is allocated. Window outputs use fallible PSRAM scratch buffers.
+#if defined(__cpp_exceptions)
+    try {
+#endif
+        return std::vector<float>(audio.data(), audio.data() + audio.size());
+#if defined(__cpp_exceptions)
+    } catch (const std::bad_alloc&) {
+        std::fprintf(stderr, "[SanoMemory] public audio allocation failed samples=%zu\n", audio.size());
+        runtime_trace_heap("sano audio allocation failed");
+        return {};
+    }
+#endif
+}
+
+SanoBuffer SanoPiperDecoder::decode_window(
+    ModelLoader& loader,
+    const float* latent,
+    int full_frames,
+    int first_frame,
+    int frames,
+    ggml_backend_t backend,
+    bool tiled,
+    std::vector<float>* consumed_latent
+) {
+    const DecoderGeometry geometry(config_);
+    DecoderSpan current = geometry.span(0, full_frames, first_frame, frames);
     // The converter writes tensors in this exact runtime order so each select
     // becomes one bulk file range on host/ESP backends when alignment permits.
     packed_conv::Q4WeightCache weight_cache;
     GraphState graph_state;
     if (!loader.select({"decoder.pre."})) return {};
     SanoBuffer value = sano_run_tiled(
-        latent.data(), frames, config_.acoustic_out_channels,
-        config_.decoder_channels[0], 1, tiled ? 64 : frames, config_.decoder_pre_kernel / 2,
-        "decoder.pre", [&](const float* data, int full, int offset, int count) {
-            return run_pre(graph_state, loader, data, full, offset, count, backend);
-        });
+        latent, full_frames, config_.acoustic_out_channels,
+        config_.decoder_channels[0], 1, tiled ? 64 : full_frames, config_.decoder_pre_kernel / 2,
+        "decoder.pre", [&](const float* data, int full, int tile_offset, int count) {
+            // Copy graph inputs directly from the original channel planes.
+            return run_pre(graph_state, loader, data, full, tile_offset,
+                           count, backend);
+        }, current.begin, current.end);
     graph_state.clear();
-    std::vector<float>().swap(latent);
+    if (consumed_latent) std::vector<float>().swap(*consumed_latent);
     loader.release_selected();
     if (value.empty()) return {};
 
-    int current_frames = frames;
+    int current_frames = current.size();
     for (int stage = 0; stage < 3; ++stage) {
         weight_cache.clear();
         if (!loader.select({
@@ -448,13 +671,7 @@ std::vector<float> SanoPiperDecoder::decode(
                 "decoder.res" + std::to_string(stage) + "."})) {
             return {};
         }
-        int radius = 0;
-        for (int branch = 0; branch < 3; ++branch) {
-            if (config_.branch_enabled(stage, branch)) {
-                radius = std::max(radius, (kBankKernels[branch] / 2) *
-                    (kBankDilations1[branch] + kBankDilations2[branch]));
-            }
-        }
+        const int radius = stage_radius(config_, stage);
         const int rate = config_.decoder_up_strides[stage];
         const int halo = (radius + config_.decoder_up_kernels[stage] + rate - 1) / rate;
         // The last stage works at audio rate. Keep its graph in a small PSRAM
@@ -463,17 +680,44 @@ std::vector<float> SanoPiperDecoder::decode(
         // halo work. Scale the window down for models with wider channels.
         const int cores[] = {32, 64,
             std::max(32, std::min<int>(384, 9216 / config_.decoder_channels[3]))};
+        // Each cached output must have the same full receptive field in both
+        // windows. Conv2 also contains the sum of earlier residual branches.
+        std::array<int, 6> cache_radii{};
+        int cache_slots = 0, accumulated_radius = 0;
+        const int up_radius = config_.decoder_up_paddings[stage];
+        for (int branch = 0; branch < 3; ++branch) {
+            if (!config_.branch_enabled(stage, branch)) continue;
+            const int first_radius = up_radius + (kBankKernels[branch] / 2) * kBankDilations1[branch];
+            cache_radii[cache_slots++] = first_radius;
+            accumulated_radius = std::max(accumulated_radius,
+                first_radius + (kBankKernels[branch] / 2) * kBankDilations2[branch]);
+            cache_radii[cache_slots++] = accumulated_radius;
+        }
+        bool reuse_enabled = false;
+#if defined(INFLECT_LOW_MEMORY) && INFLECT_SANO_CHUNK_REUSE
+        reuse_enabled = tiled && current_frames > cores[stage] + halo &&
+            runtime_has_s8_dot_blocks_32();
+#endif
+        SanoChunkReuse reuse(reuse_enabled, config_.decoder_channels[stage + 1],
+                            rate, halo, cache_radii, cache_slots);
+        const DecoderSpan wanted = geometry.span(stage + 1, full_frames, first_frame, frames);
+        // Convert global output coordinates to this compact input's origin.
+        // Origins remain in stage frame units, preserving upsample alignment.
+        const int output_begin = wanted.begin - current.begin * rate;
+        const int output_end = wanted.end - current.begin * rate;
         value = sano_run_tiled(
             value.data(), current_frames, config_.decoder_channels[stage],
             config_.decoder_channels[stage + 1], rate, tiled ? cores[stage] : current_frames, halo,
             ("decoder.stage" + std::to_string(stage)).c_str(),
-            [&](const float* data, int full, int offset, int count) {
-                return run_stage(graph_state, loader, data, full, offset, count, stage, backend);
-            });
+            [&](const float* data, int full, int offset, int count, int next_offset) {
+                return run_stage(graph_state, loader, data, full, offset, count, stage, backend,
+                                 reuse_enabled ? &reuse : nullptr, next_offset);
+            }, output_begin, output_end);
         graph_state.clear();
         loader.release_selected();
         if (value.empty()) return {};
-        current_frames *= config_.decoder_up_strides[stage];
+        current = wanted;
+        current_frames = current.size();
     }
 
     std::vector<std::string> post_prefixes{"decoder.post."};
@@ -482,13 +726,8 @@ std::vector<float> SanoPiperDecoder::decode(
         post_prefixes.push_back("decoder.post_filter.");
     }
     if (!loader.select(post_prefixes)) return {};
-    int post_halo = config_.decoder_post_kernel / 2;
-    if (config_.post_filter_channels > 0) {
-        post_halo += config_.post_filter_kernel - 1;
-        for (int layer = 0; layer < config_.post_filter_layers; ++layer) {
-            post_halo += layer + 2;
-        }
-    }
+    const int post_halo = post_radius(config_);
+    const DecoderSpan wanted = geometry.span(4, full_frames, first_frame, frames);
     value = sano_run_tiled(
         value.data(), current_frames, config_.decoder_channels[3], 1, 1,
         tiled ? (config_.post_filter_channels > 0 ? 512 :
@@ -496,7 +735,7 @@ std::vector<float> SanoPiperDecoder::decode(
         post_halo, "decoder.post",
         [&](const float* data, int full, int offset, int count) {
             return run_post(graph_state, loader, data, full, offset, count, backend);
-        });
+        }, wanted.begin - current.begin, wanted.end - current.begin);
     graph_state.clear();
     loader.release_selected();
     if (value.size() != static_cast<size_t>(frames) *
@@ -507,19 +746,7 @@ std::vector<float> SanoPiperDecoder::decode(
                      static_cast<size_t>(frames) * SanoPiperConfig::kHopLength);
         return {};
     }
-    // The large activation graphs and stage inputs have been released before
-    // constructing the public audio vector.
-#if defined(__cpp_exceptions)
-    try {
-#endif
-        return std::vector<float>(value.data(), value.data() + value.size());
-#if defined(__cpp_exceptions)
-    } catch (const std::bad_alloc&) {
-        std::fprintf(stderr, "[SanoMemory] public audio allocation failed samples=%zu\n", value.size());
-        runtime_trace_heap("sano audio allocation failed");
-        return {};
-    }
-#endif
+    return value;
 }
 
 } // namespace inflect

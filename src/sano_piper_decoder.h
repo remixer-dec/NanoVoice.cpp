@@ -8,6 +8,8 @@
 
 namespace inflect {
 
+class SanoChunkReuse;
+
 // Stage-loaded decoder with bounded activation graphs and exact halo cropping.
 class SanoPiperDecoder {
 public:
@@ -25,6 +27,18 @@ public:
 
 private:
     SanoPiperConfig config_;
+    // Emit only the requested latent-frame core. Each stage retains the
+    // context needed by the next stage, then discards the rest immediately.
+    SanoBuffer decode_window(
+        ModelLoader& loader,
+        const float* latent,
+        int full_frames,
+        int first_frame,
+        int frames,
+        ggml_backend_t backend,
+        bool tiled,
+        std::vector<float>* consumed_latent);
+
     struct GraphState {
         ggml_context* ctx = nullptr;
         ggml_gallocr_t allocator = nullptr;
@@ -63,7 +77,9 @@ private:
         int offset,
         int input_frames,
         int stage,
-        ggml_backend_t backend);
+        ggml_backend_t backend,
+        SanoChunkReuse* reuse = nullptr,
+        int next_offset = -1);
 
     SanoGraphOutput run_post(
         GraphState& state,

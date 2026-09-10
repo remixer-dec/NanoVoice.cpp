@@ -160,18 +160,30 @@ bool conv1d(
         const float* w = row.read(weight, out, kernel * in_channels);
         if (!w) return false;
         const float b = bias ? scalar_at(bias, out) : 0.0f;
-        for (int t = 0; t < time; ++t) {
-            float sum = b;
+        // Reuse a decoded coefficient across a bounded time strip. Each
+        // sample still accumulates taps/channels in its original order.
+        constexpr int tile = 32;
+        for (int start = 0; start < time; start += tile) {
+            const int count = std::min(tile, time - start);
+            float sums[tile];
+            std::fill_n(sums, count, b);
             for (int k = 0; k < kernel; ++k) {
-                const int source_t = t + k * dilation - padding;
-                if (source_t < 0 || source_t >= time) continue;
+                const int origin = start + k * dilation - padding;
+                const int begin = std::max(0, -origin);
+                const int end = std::min(count, time - origin);
+                if (begin >= end) continue;
+                const float* source = input.data() +
+                    static_cast<size_t>(origin + begin) * in_channels;
                 for (int in = 0; in < in_channels; ++in) {
-                    const int weight_index = k + kernel * in;
-                    sum += input[static_cast<size_t>(source_t) * in_channels + in] *
-                           w[weight_index];
+                    const float coefficient = w[k + kernel * in];
+                    for (int t = begin; t < end; ++t) {
+                        sums[t] += source[static_cast<size_t>(t - begin) * in_channels + in] *
+                                   coefficient;
+                    }
                 }
             }
-            output[static_cast<size_t>(t) * out_channels + out] = sum;
+            for (int t = 0; t < count; ++t)
+                output[static_cast<size_t>(start + t) * out_channels + out] = sums[t];
         }
     }
     return true;

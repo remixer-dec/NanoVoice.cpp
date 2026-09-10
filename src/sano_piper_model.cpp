@@ -20,7 +20,7 @@ namespace {
 
 #ifndef INFLECT_SANO_MAX_FRAMES
 #if defined(INFLECT_LOW_MEMORY)
-#define INFLECT_SANO_MAX_FRAMES 128
+#define INFLECT_SANO_MAX_FRAMES 1024
 #else
 #define INFLECT_SANO_MAX_FRAMES 0
 #endif
