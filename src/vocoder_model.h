@@ -58,7 +58,7 @@ struct QuantConvTranspose1dOpData {
     int crop_left;
     const int8_t* cached_values = nullptr;
     const float* cached_scales = nullptr;
-    VocoderConvEpilogue epilogue;
+    VocoderConvEpilogue epilogue{};
 };
 
 struct VocoderQuantConv1dOpData {
@@ -69,7 +69,7 @@ struct VocoderQuantConv1dOpData {
     int dilation;
     const int8_t* cached_values = nullptr;
     const float* cached_scales = nullptr;
-    VocoderConvEpilogue epilogue;
+    VocoderConvEpilogue epilogue{};
     // Negative disables input activation; nonnegative is the LeakyReLU slope.
     float input_negative_slope = -1.0f;
     bool sano_reuse_eligible = false;

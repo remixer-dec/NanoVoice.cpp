@@ -80,6 +80,7 @@ if [[ "${os_name}" == "Linux" ]]; then
 fi
 
 C_SOURCES=(
+  src/atom_dsp_kernels.c
   ggml/src/ggml.c
   ggml/src/ggml-alloc.c
   ggml/src/ggml-quants.c
@@ -89,6 +90,12 @@ C_SOURCES=(
 
 CXX_SOURCES=(
   src/main.cpp
+  src/atom_cli.cpp
+  src/atom_model.cpp
+  src/atom_synthesizer.cpp
+  src/atom_frontend.cpp
+  src/atom_dsp.cpp
+  src/atom_dsp_fast.cpp
   src/synthesizer.cpp
   src/griffin_lim_vocoder.cpp
   src/model_loader.cpp

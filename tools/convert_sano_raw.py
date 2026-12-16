@@ -18,6 +18,16 @@ Typical two-step conversion:
       --output amy-1p1m-f32.gguf \
       --config-out amy-1p1m-inflect.json
 
+    # Russian package aliases used by the batch conversion scripts:
+    python tools/convert_sano_raw.py \
+      --voice-dir sano-reference/ru-irina-1p57m \
+      --voice-name ru-irina-1p57m \
+      --output ru-irina-1p57m-f32.gguf
+    python tools/convert_sano_raw.py \
+      --voice-dir sano-reference/ru-irina-0p51m \
+      --voice-name ru-irina-0p51m \
+      --output ru-irina-0p51m-f32.gguf
+
     python tools/convert_sano.py \
       --input amy-1p1m-f32.gguf \
       --config amy-1p1m-inflect.json \
@@ -142,7 +152,8 @@ def normalize_phoneme_map(raw: Any) -> dict[str, int | list[int]]:
 
 
 def normalize_config(
-    manifest: dict[str, Any], phoneme: dict[str, Any] | None
+    manifest: dict[str, Any], phoneme: dict[str, Any] | None,
+    voice_name: str | None = None,
 ) -> dict[str, Any]:
     dur_comp = component(manifest, "duration")
     ac_comp = component(manifest, "acoustic")
@@ -170,7 +181,7 @@ def normalize_config(
         raise ValueError(f"decoder.channels must contain four positive integers, got {channels!r}")
 
     out: dict[str, Any] = {
-        "voice": str(manifest.get("voice") or manifest.get("package_name") or "sano-piperlite"),
+        "voice": str(voice_name or manifest.get("voice") or manifest.get("package_name") or "sano-piperlite"),
         "language": str(require(manifest, "language", "manifest")),
         "sample_rate": int(require(manifest, "sample_rate", "manifest")),
         "duration_length_scale": float(
@@ -285,7 +296,13 @@ def read_tensors(
     return tensors
 
 
-def write_gguf(output: Path, tensors: dict[str, np.ndarray], manifest: dict[str, Any], dtype: str) -> None:
+def write_gguf(
+    output: Path,
+    tensors: dict[str, np.ndarray],
+    manifest: dict[str, Any],
+    dtype: str,
+    voice_name: str | None = None,
+) -> None:
     try:
         import gguf
     except ImportError as exc:
@@ -297,7 +314,7 @@ def write_gguf(output: Path, tensors: dict[str, np.ndarray], manifest: dict[str,
     output.parent.mkdir(parents=True, exist_ok=True)
     writer = gguf.GGUFWriter(str(output), "sanotts")
     writer.add_string("sanotts.graph", "piperlite")
-    writer.add_string("general.name", str(manifest.get("voice") or output.stem))
+    writer.add_string("general.name", str(voice_name or manifest.get("voice") or output.stem))
     writer.add_string("sanotts.source_format", str(manifest.get("format", "")))
     writer.add_uint32("sanotts.sample_rate", int(manifest.get("sample_rate", 22050)))
     writer.add_uint32("sanotts.hop_length", int(manifest.get("hop_length", 256)))
@@ -322,6 +339,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--voice-dir", type=Path, required=True,
         help="Local sanoTTS Piperlite package containing manifest.json + weights.fp16.bin",
+    )
+    parser.add_argument(
+        "--voice-name",
+        help="Release name to write into the generated config and GGUF metadata (for example ru-irina-1p57m)",
     )
     parser.add_argument("--output", type=Path, required=True, help="Canonical intermediate GGUF")
     parser.add_argument(
@@ -376,7 +397,7 @@ def main(argv: list[str] | None = None) -> int:
     if phoneme is None:
         print(f"warning: {phoneme_path.name} not found; generated config will require --phoneme-config later")
 
-    normalized = normalize_config(manifest, phoneme)
+    normalized = normalize_config(manifest, phoneme, args.voice_name)
     tensors = read_tensors(manifest, weights_path, verify_tensor_hashes=not args.no_verify)
 
     # Catch obvious family mismatches before writing the intermediate file.
@@ -384,7 +405,7 @@ def main(argv: list[str] | None = None) -> int:
         if not any(name.startswith(prefix) for name in tensors):
             raise SystemExit(f"error: no {prefix} tensors found")
 
-    write_gguf(args.output, tensors, manifest, args.dtype)
+    write_gguf(args.output, tensors, manifest, args.dtype, args.voice_name)
 
     config_out = args.config_out or args.output.with_suffix(args.output.suffix + ".config.json")
     config_out.parent.mkdir(parents=True, exist_ok=True)

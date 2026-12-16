@@ -3,6 +3,7 @@
 #include "model_config.h"
 #include "sano_frontend.h"
 #include "v2_frontend.h"
+#include "atom_dsp_kernels.h"
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -105,6 +106,10 @@ struct RuntimeConfig {
     DotS8ScaledPairBlocks32Fn dot_s8_scaled_pair_blocks_32 = nullptr;
 #endif
     const char* backend_label = nullptr;
+    // Atom DSP hooks are available in desktop and low-memory builds. Null
+    // selects the allocation-free portable C implementations.
+    InflectAtomOscillatorFn atom_oscillator = nullptr;
+    InflectAtomFFT1024Fn atom_fft1024 = nullptr;
 };
 
 void configure_runtime(const RuntimeConfig& config);

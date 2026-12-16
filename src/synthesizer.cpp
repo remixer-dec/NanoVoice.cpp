@@ -736,7 +736,9 @@ bool Synthesizer::synthesize_sano_streaming(
         while (cursor < text.size() && std::isspace(static_cast<unsigned char>(text[cursor])))
             ++cursor;
         if (cursor == text.size()) break;
+#if defined(INFLECT_LOW_MEMORY)
         runtime_cooperate();
+#endif
         if (runtime_cancelled()) return false;
 
         size_t end = text.find_first_of(".!?;", cursor);

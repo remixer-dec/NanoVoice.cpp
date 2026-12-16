@@ -1,5 +1,6 @@
 #include "inflect-nano.h"
 #include "utils.h"
+#include "atom_cli.h"
 #include <cstdlib>
 #include <cstdio>
 #include <cctype>
@@ -44,6 +45,13 @@ static bool is_griffin_lim_backend(const std::string& backend) {
 
 int main(int argc, char** argv) {
     using namespace inflect;
+
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--atom-model") == 0 ||
+            (std::strcmp(argv[i], "--model-family") == 0 && i + 1 < argc &&
+             std::strcmp(argv[i + 1], "atom") == 0))
+            return atom_main(argc, argv);
+    }
 
     std::string text = "Hello, this is a test of the Inflect Nano text to speech system.";
     std::string acoustic_path = "inflect_acoustic.gguf";

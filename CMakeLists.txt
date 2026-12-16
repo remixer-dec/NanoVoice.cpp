@@ -50,6 +50,13 @@ endif()
 add_subdirectory(ggml)
 
 set(INFLECT_SOURCES
+    src/atom_cli.cpp
+    src/atom_model.cpp
+    src/atom_synthesizer.cpp
+    src/atom_frontend.cpp
+    src/atom_dsp.cpp
+    src/atom_dsp_fast.cpp
+    src/atom_dsp_kernels.c
     src/synthesizer.cpp
     src/griffin_lim_vocoder.cpp
     src/model_loader.cpp
@@ -91,6 +98,14 @@ if(INFLECT_PROFILE_ACOUSTIC_OPS)
 endif()
 
 if(BUILD_TESTING)
+    add_executable(test-atom-kernels tests/test_atom_kernels.cpp src/atom_dsp_kernels.c)
+    target_include_directories(test-atom-kernels PRIVATE src)
+    add_test(NAME atom-kernels COMMAND test-atom-kernels)
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME atom-tools COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_atom_tools.py --binary $<TARGET_FILE:inflect-sano>)
+    endif()
     add_executable(test-sano-pipeline tests/test_sano_pipeline.cpp ${INFLECT_SOURCES})
     target_include_directories(test-sano-pipeline PRIVATE src ggml/include)
     target_compile_definitions(test-sano-pipeline PRIVATE INFLECT_LOW_MEMORY)

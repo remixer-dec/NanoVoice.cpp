@@ -81,7 +81,9 @@ void replace_all(std::string& text, std::string_view from, std::string_view to) 
 
 void replace_words_ci(std::string& text, std::string_view from, std::string_view to) {
     for (size_t pos = 0; pos + from.size() <= text.size();) {
+        // A leading digit keeps ordinals intact: "21st." is not "21 saint".
         bool match = boundary_before(text, pos) &&
+                     (pos == 0 || !ascii_digit(text[pos - 1])) &&
                      boundary_after(text, pos + from.size());
         for (size_t i = 0; match && i < from.size(); ++i) {
             match = ascii_lower(text[pos + i]) == ascii_lower(from[i]);

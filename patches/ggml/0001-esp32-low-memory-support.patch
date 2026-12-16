@@ -16,7 +16,7 @@ index 5d1ca5ff..20347f5a 100644
 +
 +#endif // INFLECT_GGML_CPU_IMPL_H
 diff --git a/src/ggml-cpu/ggml-cpu.c b/src/ggml-cpu/ggml-cpu.c
-index 491316f7..9b7611d7 100644
+index 491316f7..88adcc97 100644
 --- a/src/ggml-cpu/ggml-cpu.c
 +++ b/src/ggml-cpu/ggml-cpu.c
 @@ -76,11 +76,13 @@
@@ -33,7 +33,22 @@ index 491316f7..9b7611d7 100644
  
  // precomputed f32 table for ue4m3 (1 KB) (simd-mappings.h)
  float ggml_table_f32_ue4m3[1 << 8];
-@@ -3829,6 +3831,7 @@ void ggml_cpu_init(void) {
+@@ -2264,10 +2266,13 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
+             } break;
+         case GGML_OP_REPEAT:
+         case GGML_OP_REPEAT_BACK:
+-        case GGML_OP_LEAKY_RELU:
+             {
+                 n_tasks = 1;
+             } break;
++        case GGML_OP_LEAKY_RELU:
++            {
++                n_tasks = node->type == GGML_TYPE_F32 ? n_threads : 1;
++            } break;
+         case GGML_OP_UNARY:
+             switch (ggml_get_unary_op(node)) {
+                 case GGML_UNARY_OP_ABS:
+@@ -3829,6 +3834,7 @@ void ggml_cpu_init(void) {
  
      if (is_first_call) {
          // initialize GELU, Quick GELU, SILU and EXP F32 tables
@@ -41,7 +56,7 @@ index 491316f7..9b7611d7 100644
          {
              const uint64_t t_start = ggml_time_us(); UNUSED(t_start);
  
-@@ -3856,24 +3859,27 @@ void ggml_cpu_init(void) {
+@@ -3856,24 +3862,27 @@ void ggml_cpu_init(void) {
              const uint64_t t_end = ggml_time_us(); UNUSED(t_end);
  
              GGML_PRINT_DEBUG("%s: GELU, Quick GELU, SILU and EXP tables initialized in %f ms\n", __func__, (t_end - t_start)/1000.0);
@@ -120,6 +135,44 @@ index 74631c28..2891ee9e 100644
  }
  
  static const struct ggml_backend_i ggml_backend_cpu_i = {
+diff --git a/src/ggml-cpu/ops.cpp b/src/ggml-cpu/ops.cpp
+index 42ec809c..d4e3a489 100644
+--- a/src/ggml-cpu/ops.cpp
++++ b/src/ggml-cpu/ops.cpp
+@@ -2704,10 +2704,6 @@ static void ggml_compute_forward_leaky_relu_f32(
+ 
+     const ggml_tensor * src0 = dst->src[0];
+ 
+-    if (params->ith != 0) {
+-        return;
+-    }
+-
+     assert(ggml_is_contiguous_1(src0));
+     assert(ggml_is_contiguous_1(dst));
+     assert(ggml_are_same_shape(src0, dst));
+@@ -2721,10 +2717,18 @@ static void ggml_compute_forward_leaky_relu_f32(
+     assert(dst->nb[0]  == sizeof(float));
+     assert(src0->nb[0] == sizeof(float));
+ 
+-    for (int i = 0; i < n; i++) {
+-        ggml_vec_leaky_relu_f32(nc,
+-                (float *) ((char *) dst->data  + i*( dst->nb[1])),
+-                (float *) ((char *) src0->data + i*(src0->nb[1])), negative_slope);
++    // Split elements, not just channels: narrow and mono audio tensors still
++    // use every active worker. Preserve row strides and scalar semantics.
++    const int64_t total = (int64_t) n * nc;
++    const int64_t end = total * (params->ith + 1) / params->nth;
++    for (int64_t offset = total * params->ith / params->nth; offset < end;) {
++        const int64_t row = offset / nc;
++        const int col = (int) (offset % nc);
++        const int count = (int) std::min<int64_t>(nc - col, end - offset);
++        ggml_vec_leaky_relu_f32(count,
++                (float *) ((char *) dst->data + row * dst->nb[1]) + col,
++                (float *) ((char *) src0->data + row * src0->nb[1]) + col, negative_slope);
++        offset += count;
+     }
+ }
+ 
 diff --git a/src/ggml-cpu/simd-mappings.h b/src/ggml-cpu/simd-mappings.h
 index fca5119e..8da6de86 100644
 --- a/src/ggml-cpu/simd-mappings.h
@@ -268,7 +321,7 @@ index 5de9cb5b..e037adb1 100644
  }
  #else
  inline static void ggml_vec_gelu_quick_f32(const int n, float * y, const float * x) {
-@@ -1413,6 +1439,11 @@ inline static void ggml_vec_reglu_f16 (const int n, float * y, const float * x,
+@@ -1413,6 +1439,11 @@ inline static void ggml_vec_reglu_f16 (const int n, ggml_fp16_t * y, const ggml_
  
  #ifdef GGML_GELU_FP16
  inline static void ggml_vec_geglu_f32(const int n, float * y, const float * x, const float * g) {

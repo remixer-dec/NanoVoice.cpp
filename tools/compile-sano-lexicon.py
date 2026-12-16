@@ -411,10 +411,17 @@ def write_snl2(
     output: Path,
     language: str,
     frontend_hash: str,
+    *,
+    magic: bytes = b"SNL2",
+    key_normalizer=None,
 ) -> tuple[int, int, int]:
     """Write the deterministic block-compressed SNL2 format."""
     if not entries:
         raise ValueError("cannot write an empty SNL2")
+    if len(magic) != 4:
+        raise ValueError("lexicon magic must contain four bytes")
+    if key_normalizer is None:
+        key_normalizer = runtime_word_key
 
     language_bytes = language.encode("ascii")
     if len(language_bytes) > 7:
@@ -425,7 +432,7 @@ def write_snl2(
     # second caller from silently emitting a non-conforming file.
     normalized: dict[str, bytes] = {}
     for word, tokens in entries:
-        key = runtime_word_key(word)
+        key = key_normalizer(word)
         key_bytes = key.encode("utf-8")
         if not key or len(key_bytes) > 255 or len(tokens) > 255:
             raise ValueError(f"SNL2 entry exceeds uint8 limits: {word!r}")
@@ -500,7 +507,7 @@ def write_snl2(
 
     header = struct.pack(
         "<4sHHI32sIIIIIIII8sBBH",
-        b"SNL2", 1, header_size, 0, bytes.fromhex(frontend_hash),
+        magic, 1, header_size, 0, bytes.fromhex(frontend_hash),
         entry_count, bucket_count, block_count,
         bucket_dir_offset, hash_index_offset, block_dir_offset, blob_offset,
         file_size, language_bytes.ljust(8, b"\0"), 16, 16, 0,
