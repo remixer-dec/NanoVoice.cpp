@@ -81,6 +81,7 @@ void replace_all(std::string& s,std::string_view from,std::string_view to) {
 AtomFrontend::~AtomFrontend() { if(file_) std::fclose(file_); }
 void AtomFrontend::load(const std::string& path) {
     if(file_) { std::fclose(file_); file_=nullptr; }
+    recent_={};
     file_=std::fopen(path.c_str(),"rb");
     if(!file_) throw std::runtime_error("cannot open Atom ALX2 lexicon: "+path);
     try {
@@ -105,6 +106,13 @@ void AtomFrontend::load(const std::string& path) {
     } catch(...) { std::fclose(file_); file_=nullptr; throw; }
 }
 bool AtomFrontend::lookup(std::string_view key,Ids& ids) const {
+    for(const auto& r:recent_) if(!r.key.empty()&&r.key==key) { ids=r.ids; return r.found; }
+    const bool found=read_entry(key,ids);
+    auto& slot=recent_[recent_next_++%recent_.size()];
+    slot.key.assign(key); slot.found=found; slot.ids=ids;
+    return found;
+}
+bool AtomFrontend::read_entry(std::string_view key,Ids& ids) const {
     ids.clear(); if(!file_) throw std::runtime_error("Atom lexicon is not loaded");
     if(key.empty()||key.size()>255) return false;
     uint64_t hash=14695981039346656037ULL;
@@ -113,6 +121,7 @@ bool AtomFrontend::lookup(std::string_view key,Ids& ids) const {
     read_at(file_,a[3]+3*(hash%a[1]),pair,6);
     uint32_t first=le(pair,3),last=le(pair+3,3);
     if(first>last||last>a[0]||last-first>16) throw std::invalid_argument("invalid ALX2 bucket");
+    if(first==last) return false;
     std::array<uint8_t,80> records;
     read_at(file_,a[4]+first*5,records.data(),(last-first)*5);
     for(uint32_t r=0;r<last-first;++r) {
@@ -351,6 +360,7 @@ AtomFrontendResult AtomFrontend::process(const std::string& text) const {
                 if(input.compare(i,3,"—")==0||input.compare(i,3,"…")==0||
                    input.compare(i,3,"“")==0||input.compare(i,3,"”")==0) break;
             }
+            if(i<input.size()&&input[i]=='.'&&abbreviation(std::string_view(input).substr(begin,i-begin))) ++i;
         } else ++i;
         tokens.push_back({input.substr(begin,i-begin),false,{}});
     }
@@ -385,15 +395,27 @@ AtomFrontendResult AtomFrontend::process(const std::string& text) const {
     std::reverse(result.spelled_words.begin(),result.spelled_words.end());
     return result;
 }
-std::string atom_next_sentence(const std::string& text,size_t& cursor) {
+bool AtomFrontend::abbreviation(std::string_view word) const {
+    if(word.empty()) return false;
+    const std::string key=std::string(word)+".";
+    Ids ids; return lookup("g:"+key,ids)||lookup("s:"+key,ids);
+}
+std::string AtomFrontend::next_sentence(const std::string& text,size_t& cursor) const {
     // Same punctuation boundary and closing-quote policy as Sano.
     size_t end=cursor;
     do {
         end=text.find_first_of(".!?;",end);
         if(end==std::string::npos) break;
-        // A decimal point or an internal dotted initial is not a
-        // sentence boundary (3.14, U.S.A.).
-        if(text[end]=='.'&&end+1<text.size()&&std::isalnum(static_cast<unsigned char>(text[end+1]))) ++end;
+        if(text[end]!='.') break;
+        // A decimal point or an internal dotted initial is not a sentence
+        // boundary (3.14, U.S.A.), nor is a period followed by more text in
+        // lower case (U.S.A. is) or ending an abbreviation (Dr. Smith).
+        size_t word=end;
+        while(word>cursor&&std::isalpha(static_cast<unsigned char>(text[word-1]))) --word;
+        const size_t next=text.find_first_not_of(" \t\r\n",end+1);
+        if(end+1<text.size()&&std::isalnum(static_cast<unsigned char>(text[end+1]))) ++end;
+        else if(next!=std::string::npos&&(std::islower(static_cast<unsigned char>(text[next]))||
+                                         abbreviation(std::string_view(text).substr(word,end-word)))) ++end;
         else break;
     } while(end<text.size());
     if(end==std::string::npos) end=text.size();

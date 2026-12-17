@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace inflect {
@@ -19,9 +20,6 @@ struct ChotuState {
     std::array<float,212> ola_tail{};
     float phase = 0;
     int64_t enc_pos = 0, dec_pos = 0, noise_pos = 0;
-    uint32_t stage_ms[4] = {}; // encoder, decoder, vocoder network, synthesis
-    uint64_t matrix_cycles[4] = {}; // the stages' matrix time, fused input preparation included
-    uint64_t attention_cycles = 0; // part of the decoder
     void reset();
 };
 
@@ -56,10 +54,19 @@ private:
     void dense_into(const std::string& name, int rows, int in, int out, const AtomRowLoader& load,
                     float* y, bool accumulate = false) const;
     ChotuFloats dense(const ChotuFloats& x, int rows, int in, int out, const std::string& name) const;
-    std::map<std::string, ChotuFloats> weights_;
-    std::map<std::string, Packed> matrices_;
+    // The index and its names live in PSRAM: as default allocations, its
+    // ~105 small nodes went to internal RAM (~11 KB) and split the largest
+    // free block that synthesis scratch and audio playback need.
+    using Name = std::basic_string<char, std::char_traits<char>, AtomAllocator<char>>;
+    struct NameLess {
+        using is_transparent = void; // find() by std::string without a copy
+        bool operator()(std::string_view a, std::string_view b) const { return a < b; }
+    };
+    template<class T> using Index = std::map<Name, T, NameLess, AtomAllocator<std::pair<const Name, T>>>;
+    Index<ChotuFloats> weights_;
+    Index<Packed> matrices_;
     std::vector<std::string> voices_;
-    std::vector<float> twiddles_; // 512-point FFT, cos/sin interleaved
+    ChotuFloats twiddles_; // 512-point FFT, cos/sin interleaved
 };
 
 // Optional probe of intermediate tensors for golden comparison (tests only).

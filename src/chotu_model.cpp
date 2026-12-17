@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <functional>
+#include <memory>
 #include <stdexcept>
 #if __has_include(<esp_dsp.h>)
 #include <esp_dsp.h>
@@ -25,7 +27,6 @@ using Values = ChotuFloats;
 constexpr float kTwoPi = 6.2831854820251465f; // the export's float constant
 
 ChotuProbe g_probe = nullptr;
-uint64_t g_matrix_cycles = 0; // all dense() time, for the stage log
 void* g_probe_user = nullptr;
 void probe(const char* name, const float* data, size_t count) {
     if (g_probe) g_probe(name, std::vector<float>(data, data + count), g_probe_user);
@@ -132,13 +133,14 @@ Values attention(const Attention& a, Values& qkv, int rows, int queries, int com
     const float scale = 1.0f / std::sqrt(static_cast<float>(a.head_dim));
     const size_t slot = a.head_dim, plane = static_cast<size_t>(a.window) * slot;
     Values out(static_cast<size_t>(queries) * a.width);
-    // Queries go in blocks of 32 and keys in pieces of 8: both products
+    // Queries go in blocks of 32 and keys in pieces of 16: both products
     // (queries . keys, weights . values) are esp-dsp matrix multiplies on
-    // keys and values gathered into small internal buffers (~10 KB per core).
+    // keys and values gathered into small internal buffers (14 KB per core).
     // Every key and value is read from PSRAM once per block: a head's keys
     // and values outgrow the data cache, so tall blocks save most reads.
-    // Scores stay in PSRAM.
-    constexpr int kBlock = 32, kPiece = 8, kSlab = 8; // values: 8 queries per product
+    // Longer pieces mean fewer, larger products and fewer passes adding each
+    // piece's part into the output. Scores stay in PSRAM.
+    constexpr int kBlock = 32, kPiece = 16, kSlab = 8; // values: 8 queries per product
     const int span = 2 + a.window + kBlock + a.ahead; // most keys a block sees
     parallel_for(a.heads, [&](int h0, int h1) {
         const size_t floats = kBlock * slot + 2 * kPiece * slot + kBlock * kPiece + kSlab * kPiece + kSlab * slot;
@@ -194,7 +196,11 @@ Values attention(const Attention& a, Values& qkv, int rows, int queries, int com
                     lo[b] = cached[b] < 2 + a.window ? 2 + cached[b] - cached[0] : cached_end + current[b] - current[0];
                     hi[b] = cached_end + last[b] - current[0] + 1;
                 }
-                auto visible = [&](int b, int i) { return i < 2 || (i >= lo[b] && i < hi[b]); };
+                // fn(i) for the entries i of piece [p0, p0 + width) query b sees.
+                auto for_visible = [&](int b, int p0, int width, auto&& fn) {
+                    if (p0 == 0) { fn(0); fn(1); } // lo[b] >= 2
+                    for (int i = std::max(lo[b] - p0, 0), end = std::min(hi[b] - p0, width); i < end; ++i) fn(i);
+                };
                 float best[kBlock];
                 std::fill_n(best, count, -INFINITY);
                 for (int p0 = 0; p0 < n; p0 += kPiece) {
@@ -204,35 +210,36 @@ Values attention(const Attention& a, Values& qkv, int rows, int queries, int com
                         for (int d = 0; d < a.head_dim; ++d) kt[d * kPiece + i] = k[d];
                     }
                     atom_multiply(qs, kt, sp, m, a.head_dim, kPiece);
-                    for (int b = 0; b < count; ++b)
-                        for (int i = 0; i < width; ++i)
-                            if (visible(b, p0 + i)) {
-                                const float s = sp[b * kPiece + i] * scale;
-                                score[b * span + p0 + i] = s;
-                                best[b] = std::max(best[b], s);
-                            }
+                    for (int b = 0; b < count; ++b) {
+                        const float* row = sp + b * kPiece;
+                        float* sb = score + b * span + p0;
+                        float top = best[b];
+                        for_visible(b, p0, width, [&](int i) { const float v = row[i] * scale; sb[i] = v; top = std::max(top, v); });
+                        best[b] = top;
+                    }
                 }
-                // Softmax weights. Keys more than 17 below the best weigh
+                // Softmax weights, unnormalized: 1 / total is applied as they
+                // are gathered for the value products, saving a pass over the
+                // scores in PSRAM. Keys more than 17 below the best weigh
                 // under 4e-8 against a total of at least 1, below float
                 // resolution: weight 0.
+                float inverse[kBlock];
                 for (int b = 0; b < count; ++b) {
                     float* __restrict sb = score + b * span;
                     const float top = best[b];
                     auto weigh = [&](int i) { const float d = sb[i] - top; sb[i] = d < -17 ? 0 : fast_exp(d); };
                     weigh(0); weigh(1);
+                    float total = sb[0] + sb[1];
                     int i = lo[b];
                     for (; i + 4 <= hi[b]; i += 4) { // four lanes, as weigh()
                         float d[4], e[4];
                         FOUR_LANES d[l] = sb[i + l] - top;
                         fast_exp4(d, e);
                         FOUR_LANES sb[i + l] = d[l] < -17 ? 0 : e[l];
+                        FOUR_LANES total += sb[i + l]; // in order, as a separate sum would
                     }
-                    for (; i < hi[b]; ++i) weigh(i);
-                    float total = sb[0] + sb[1];
-                    for (int i = lo[b]; i < hi[b]; ++i) total += sb[i];
-                    const float inverse = 1.0f / total;
-                    sb[0] *= inverse; sb[1] *= inverse;
-                    for (int i = lo[b]; i < hi[b]; ++i) sb[i] *= inverse;
+                    for (; i < hi[b]; ++i) { weigh(i); total += sb[i]; }
+                    inverse[b] = 1.0f / total;
                 }
                 std::fill_n(os, m * slot, 0.0f);
                 for (int p0 = 0; p0 < n; p0 += kPiece) {
@@ -240,10 +247,13 @@ Values attention(const Attention& a, Values& qkv, int rows, int queries, int com
                     for (int i = 0; i < width; ++i) std::copy_n(value(list[p0 + i]), slot, vp + i * slot);
                     for (int s0 = 0; s0 < count; s0 += kSlab) {
                         const int rows_here = std::min(kSlab, count - s0), sm = (rows_here + 3) & ~3;
-                        for (int b = 0; b < sm; ++b)
-                            for (int i = 0; i < kPiece; ++i)
-                                wp[b * kPiece + i] = b < rows_here && i < width && visible(s0 + b, p0 + i)
-                                    ? score[(s0 + b) * span + p0 + i] : 0.0f;
+                        std::fill_n(wp, sm * kPiece, 0.0f);
+                        for (int b = 0; b < rows_here; ++b) {
+                            const float* sb = score + (s0 + b) * span + p0;
+                            float* row = wp + b * kPiece;
+                            const float norm = inverse[s0 + b];
+                            for_visible(s0 + b, p0, width, [&](int i) { row[i] = sb[i] * norm; });
+                        }
                         atom_multiply(wp, vp, op, sm, kPiece, a.head_dim);
                         float* o = os + s0 * slot;
                         for (int i = 0; i < rows_here * a.head_dim; ++i) o[i] += op[i];
@@ -278,7 +288,7 @@ Values attention(const Attention& a, Values& qkv, int rows, int queries, int com
 
 // In-place radix-2 FFT of n <= 512 interleaved complex values, exp(-i...)
 // forward; tw holds cos/sin(2 pi k / 512), k < 256.
-void fft(float* x, int n, bool inverse, const std::vector<float>& tw) {
+void fft(float* x, int n, bool inverse, const ChotuFloats& tw) {
     for (int i = 1, j = 0; i < n; ++i) {
         int bit = n >> 1;
         for (; j & bit; bit >>= 1) j ^= bit;
@@ -303,7 +313,7 @@ void fft(float* x, int n, bool inverse, const std::vector<float>& tw) {
 
 // Bins 0..256 (interleaved) of 512 real samples, from a 256-point complex FFT
 // of the samples paired as (even, odd). `x` is overwritten.
-void real_fft512(float* x, float* spectrum, const std::vector<float>& tw) {
+void real_fft512(float* x, float* spectrum, const ChotuFloats& tw) {
     fft(x, 256, false, tw);
     for (int k = 0; k <= 256; ++k) {
         const int a = k & 255, b = (256 - k) & 255;
@@ -319,7 +329,7 @@ void real_fft512(float* x, float* spectrum, const std::vector<float>& tw) {
 
 // Unnormalized inverse of real_fft512: 512 real samples from Hermitian bins
 // 0..256, through a 256-point complex inverse FFT.
-void real_ifft512(const float* spectrum, float* x, const std::vector<float>& tw) {
+void real_ifft512(const float* spectrum, float* x, const ChotuFloats& tw) {
     for (int k = 0; k < 256; ++k) {
         const float xr = spectrum[2 * k], xi = spectrum[2 * k + 1];
         const float cr = spectrum[2 * (256 - k)], ci = -spectrum[2 * (256 - k) + 1];
@@ -330,6 +340,130 @@ void real_ifft512(const float* spectrum, float* x, const std::vector<float>& tw)
     }
     fft(x, 256, true, tw);
 }
+
+// Chotu's own matrix kernel, tuned for its Q4_0 weights on the S3 (Atom keeps
+// atom_matrix, tuned for its F32 network).
+// Rows [first, first + count) of a tile, transposed and zero-padded:
+// xt[stride][height].
+struct TilePart { const float* xt; size_t height, count, first; };
+
+// Outputs [o0, o1) for the tile's parts. Four outputs per pass: their weight
+// rows are expanded contiguously into a small internal buffer, once for all
+// parts, and multiply each part in one call, w[4][stride] . xt -> [4][height].
+// Writes to cached PSRAM that scatter across lines measured ~20 cycles each
+// on the S3, so all hot writes here are contiguous and internal.
+void matrix_tile(const AtomMatrix& w, const TilePart* parts, int part_count, size_t stride, int o0, int o1,
+                 const float* bias, bool accumulate, float* y) {
+    constexpr int kChunk = 4;
+    size_t height = 0;
+    for (int p = 0; p < part_count; ++p) height = std::max(height, parts[p].height);
+    ScratchBuffer scratch(sizeof(float) * kChunk * (stride + height));
+    float* weights = static_cast<float*>(scratch.data); // [kChunk][stride]
+    float* results = weights + kChunk * stride;          // [kChunk][part height]
+    std::fill_n(weights, kChunk * stride, 0.0f);         // padding stays zero
+    std::unique_ptr<ScratchBuffer> spill_buffer;         // types expanded through ggml
+    const auto type = static_cast<ggml_type>(w.type);
+    if (w.row_bytes == 0 || (type != GGML_TYPE_F32 && type != GGML_TYPE_F16 && type != GGML_TYPE_Q8_0 &&
+                             type != GGML_TYPE_Q4_0))
+        spill_buffer = std::make_unique<ScratchBuffer>((w.in + 512) * sizeof(float), ScratchMemoryKind::Psram);
+    float* spill = spill_buffer ? static_cast<float*>(spill_buffer->data) : nullptr;
+    for (int c0 = o0; c0 < o1; c0 += kChunk) {
+        const int width = std::min(kChunk, o1 - c0);
+        for (int j = 0; j < width; ++j) atom_matrix_row(w, c0 + j, weights + j * stride, spill);
+        for (int p = 0; p < part_count; ++p) {
+            const TilePart& part = parts[p];
+            if (part.count == 0) continue;
+            atom_multiply(weights, part.xt, results, kChunk, static_cast<int>(stride), static_cast<int>(part.height));
+            for (size_t t = 0; t < part.count; ++t) {
+                float* dst = y + (part.first + t) * w.out + c0;
+                for (int j = 0; j < width; ++j) {
+                    float v = results[j * part.height + t];
+                    if (bias) v += bias[c0 + j];
+                    dst[j] = accumulate ? dst[j] + v : v;
+                }
+            }
+        }
+    }
+}
+
+std::unique_ptr<ScratchBuffer> try_scratch(size_t bytes, ScratchMemoryKind kind) {
+    try { return std::make_unique<ScratchBuffer>(bytes, kind); } catch (const std::bad_alloc&) { return nullptr; }
+}
+
+// Inputs are loaded in balanced tiles, transposed: every output reads the
+// whole tile. Weight rows are expanded once per tile (Q4_0 ~8 cycles a value
+// on the S3, against ~1.7 per multiply-add), so tiles are made tall: up to
+// 20 KB in internal RAM (which coexists with audio playback) plus, for more
+// rows, a second 20 KB part in PSRAM. The product reads that part about as
+// fast while it stays in the data cache (one 48 KB PSRAM tile measured ~0.33
+// cycles per multiply-add slower); only its transposing fill is slower.
+// Within a ParallelScope both cores load half of each tile and compute half
+// of its outputs. Results do not depend on tiling or the split.
+void chotu_matrix(const AtomMatrix& w, int rows, const AtomRowLoader& load, const float* bias,
+                 bool accumulate, float* y) {
+    if (rows < 1) return;
+    // kPartRows bounds each core's [4][height] result buffer.
+    constexpr size_t kTileBytes = 20 * 1024, kPartRows = 128;
+    const size_t stride = (w.in + 3) & ~size_t(3), total = static_cast<size_t>(rows);
+    auto rows_in = [&](size_t bytes) { return std::clamp<size_t>(bytes / (sizeof(float) * stride), 1, kPartRows); };
+    auto bytes_for = [&](size_t part_rows) { return ((std::min(part_rows, total) + 3) & ~size_t(3)) * stride * sizeof(float); };
+    // Internal RAM, smaller parts if it is fragmented, else a single PSRAM part.
+    size_t near_rows = 0, far_rows = 0;
+    std::unique_ptr<ScratchBuffer> own_near;
+    for (size_t bytes : {kTileBytes, kTileBytes * 3 / 4, kTileBytes / 2}) {
+        near_rows = rows_in(bytes);
+        if ((own_near = try_scratch(bytes_for(near_rows), ScratchMemoryKind::InternalRequired))) break;
+    }
+    if (own_near) {
+        if (total > near_rows) far_rows = rows_in(kTileBytes);
+    } else {
+        near_rows = rows_in(kTileBytes);
+        own_near = std::make_unique<ScratchBuffer>(bytes_for(near_rows), ScratchMemoryKind::Psram);
+    }
+    float* near = static_cast<float*>(own_near->data);
+    const size_t tiles = (total + near_rows + far_rows - 1) / (near_rows + far_rows);
+    const size_t tile = (total + tiles - 1) / tiles, near_count = std::min(tile, near_rows);
+    // Extra columns are zero or left over from the previous tile, and never stored.
+    const size_t near_height = (near_count + 3) & ~size_t(3), far_height = (tile - near_count + 3) & ~size_t(3);
+    float* far = nullptr;
+    std::unique_ptr<ScratchBuffer> own_far;
+    if (far_height) {
+        own_far = std::make_unique<ScratchBuffer>(far_height * stride * sizeof(float), ScratchMemoryKind::Psram);
+        far = static_cast<float*>(own_far->data);
+        std::fill_n(far, far_height * stride, 0.0f);
+    }
+    std::fill_n(near, near_height * stride, 0.0f); // padding rows stay zero
+    for (size_t t = 0; t < total; t += tile) {
+        const size_t count = std::min(tile, total - t), in_near = std::min(count, near_count);
+        // Tile rows first + [r0, r1) into a part with `height` columns.
+        auto fill_part = [&](size_t first, float* part, size_t height, int r0, int r1) {
+            ScratchBuffer row_buffer(w.in * sizeof(float));
+            auto* row = static_cast<float*>(row_buffer.data);
+            for (int r = r0; r < r1; ++r) {
+                load(static_cast<int>(t + first) + r, row);
+                for (int c = 0; c < w.in; ++c) part[c * height + r] = row[c];
+            }
+        };
+        // Each part is split between the cores on its own: far rows fill
+        // slower, and an uneven split left one core waiting.
+        auto fill = [&](bool split) {
+            auto run = [&](size_t rows_here, const std::function<void(int, int)>& fn) {
+                if (split) parallel_for(static_cast<int>(rows_here), fn);
+                else fn(0, static_cast<int>(rows_here));
+            };
+            run(in_near, [&](int r0, int r1) { fill_part(0, near, near_height, r0, r1); });
+            if (count > in_near) run(count - in_near, [&](int r0, int r1) { fill_part(in_near, far, far_height, r0, r1); });
+        };
+        const TilePart parts[2] = {{near, near_height, in_near, 0}, {far, far_height, count - in_near, in_near}};
+        auto compute = [&](int o0, int o1) {
+            matrix_tile(w, parts, far ? 2 : 1, stride, o0, o1, bias, accumulate, y + t * w.out);
+        };
+        if (count * w.in * w.out < 65536) { fill(false); compute(0, w.out); continue; }
+        fill(true);
+        parallel_for(w.out, compute);
+    }
+}
+
 } // namespace
 
 void chotu_set_probe(ChotuProbe probe_fn, void* user) { g_probe = probe_fn; g_probe_user = user; }
@@ -351,18 +485,16 @@ void ChotuModel::dense_into(const std::string& name, int rows, int in, int out, 
     const size_t stem = name.size() - 6;
     const bool biased = name.size() > 6 && name.compare(stem, 6, "weight") == 0;
     const float* bias = biased ? w(name.substr(0, stem) + "bias").data() : nullptr;
-    const uint32_t started = runtime_now_cycles();
     if (g_probe) {
         // Calibration (tools/quant_calibrate) records each input as "x:<name>".
         Values x(static_cast<size_t>(rows) * in);
         for (int r = 0; r < rows; ++r) load(r, x.data() + static_cast<size_t>(r) * in);
         probe(("x:" + name).c_str(), x);
-        atom_matrix(matrix, rows, [&](int r, float* row) { std::copy_n(x.data() + static_cast<size_t>(r) * in, in, row); },
+        chotu_matrix(matrix, rows, [&](int r, float* row) { std::copy_n(x.data() + static_cast<size_t>(r) * in, in, row); },
                     bias, accumulate, y);
     } else {
-        atom_matrix(matrix, rows, load, bias, accumulate, y);
+        chotu_matrix(matrix, rows, load, bias, accumulate, y);
     }
-    g_matrix_cycles += runtime_now_cycles() - started;
 }
 
 Values ChotuModel::dense(const Values& x, int rows, int in, int out, const std::string& name) const {
@@ -377,9 +509,6 @@ void ChotuState::reset() {
     dec_kv.assign(4 * 2 * 4 * 122 * 40, 0.0f);
     stem.fill(0); conv.fill(0); ola_tail.fill(0);
     phase = 0; enc_pos = dec_pos = noise_pos = 0;
-    std::fill(std::begin(stage_ms), std::end(stage_ms), 0);
-    std::fill(std::begin(matrix_cycles), std::end(matrix_cycles), 0);
-    attention_cycles = 0;
 }
 
 const ChotuFloats& ChotuModel::w(const std::string& name) const {
@@ -403,15 +532,16 @@ void ChotuModel::load(const std::string& path) {
     // 4-8x smaller than F32) and are expanded row by row where used: this
     // saves PSRAM and, more importantly, PSRAM bandwidth. Everything else is
     // read as F32. The math is F32 either way.
-    std::map<std::string, ChotuFloats> loaded;
-    std::map<std::string, Packed> matrices;
+    Index<ChotuFloats> loaded;
+    Index<Packed> matrices;
     for (const auto& name : loader.tensor_names()) {
         ggml_tensor* t = loader.get_tensor(name);
         const bool matrix = name == "voc.phi" || name == "voc.bap" ||
             (ggml_n_dims(t) >= 2 && name.size() > 7 && name.compare(name.size() - 7, 7, ".weight") == 0 &&
              name.find("dwconv") == std::string::npos);
-        if (!matrix) { loader.read_f32(name, "chotu", loaded[name]); continue; }
-        Packed& m = matrices[name];
+        const Name key(name.data(), name.size());
+        if (!matrix) { loader.read_f32(name, "chotu", loaded[key]); continue; }
+        Packed& m = matrices[key];
         m.type = t->type;
         m.bytes.resize(ggml_nbytes(t));
         ggml_backend_tensor_get(t, m.bytes.data(), 0, m.bytes.size());
@@ -441,14 +571,6 @@ void ChotuModel::step(const std::vector<int32_t>& ids, int commit, const float* 
     const float* speaker = voice + 96;
 
     // ── Encoder: 4 weight-tied loops over 96 channels ──
-    uint32_t started = runtime_now_ms();
-    uint64_t matrix_mark = g_matrix_cycles;
-    auto finish = [&](int stage) {
-        state.stage_ms[stage] += runtime_now_ms() - started;
-        state.matrix_cycles[stage] += g_matrix_cycles - matrix_mark;
-        started = runtime_now_ms();
-        matrix_mark = g_matrix_cycles;
-    };
     Values x(static_cast<size_t>(rows) * 96);
     const auto& emb = w("emb");
     for (int r = 0; r < rows; ++r) {
@@ -502,7 +624,6 @@ void ChotuModel::step(const std::vector<int32_t>& ids, int commit, const float* 
     // rows see 4 frames ahead per loop, so those depend on at most 16 more
     // frames; later lookahead frames would be computed and discarded.
     const int frames = std::min(end.back(), committed + 1 + 4 * 4);
-    finish(0);
 
     // ── Decoder input: token state plus 6 in-token position features ──
     Values dec_in(static_cast<size_t>(frames) * 102);
@@ -546,11 +667,9 @@ void ChotuModel::step(const std::vector<int32_t>& ids, int commit, const float* 
             layer_norm(row, 160, norm1_gain.data(), norm1_bias.data());
             for (int c = 0; c < 160; ++c) row[c] = row[c] * (1 + scale[c]) + shift[c];
         }, qkv.data());
-        const uint32_t mark = runtime_now_cycles();
         const Values a = attention(dec, qkv, keys, rows_out, committed, state.dec_pos, dec_rope,
                                    w("dec.sink").data() + loop * 2 * 4 * 2 * 40,
                                    state.dec_kv.data() + loop * 2 * 4 * 122 * 40);
-        state.attention_cycles += runtime_now_cycles() - mark;
         dense_into("dec.out.weight", rows_out, 160, 160, copy_rows(a.data(), 160, 160), y.data(), true);
         dense_into("dec.up.weight", rows_out, 160, 640, [&](int f, float* row) {
             std::copy_n(y.data() + static_cast<size_t>(f) * 160, 160, row);
@@ -565,7 +684,6 @@ void ChotuModel::step(const std::vector<int32_t>& ids, int commit, const float* 
     }
     const Values head = dense(y, needed(3), 160, 88, "head.weight");
     probe("head", head);
-    finish(1);
 
     // ── Vocoder features: committed frames plus one lookahead frame ──
     // [log-f0 | voicing | mcep/4 (48) | band aperiodicity (5) | latent (32) | extra]
@@ -651,7 +769,6 @@ void ChotuModel::step(const std::vector<int32_t>& ids, int commit, const float* 
     probe("voc_tilt", tilt);
     const Values env = dense(mcep, n, 48, 514, "voc.phi");
     const Values ap = dense(bap, n, 5, 257, "voc.bap");
-    finish(2);
 
     // ── Source-filter synthesis per frame, 512-point FFT, 300-sample OLA ──
     // Frames are independent given their starting pulse phase, so they are
@@ -765,7 +882,6 @@ void ChotuModel::step(const std::vector<int32_t>& ids, int commit, const float* 
         probe("voc_spec_a", spec_a); probe("voc_spec_b", spec_b); probe("voc_frames", frames_out);
     }
     state.phase = wrap(phase[n]);
-    finish(3);
     state.enc_pos += commit;
     state.dec_pos += committed;
     state.noise_pos += committed;

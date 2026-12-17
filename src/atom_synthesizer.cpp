@@ -17,10 +17,10 @@ bool AtomSynthesizer::load(const std::string& model_path,const std::string& lexi
         model_.load(model_path);
         const uint32_t model_loaded=runtime_now_ms();
         frontend_.load(lexicon_path); loaded_=true;
-        std::fprintf(stderr,"[Atom] load model_ms=%u lexicon_ms=%u\n",
+        runtime_log("[Atom] load model_ms=%u lexicon_ms=%u\n",
             model_loaded-started,runtime_now_ms()-model_loaded);
     } catch(const std::exception& error) {
-        std::fprintf(stderr,"[Atom] load failed: %s\n",error.what());
+        runtime_log("[Atom] load failed: %s\n",error.what());
     }
     return loaded_;
 }
@@ -40,12 +40,12 @@ bool AtomSynthesizer::synthesize(const std::string& text,const AtomSynthParams& 
 #if defined(INFLECT_LOW_MEMORY)
             runtime_cooperate();
 #endif
-            const std::string sentence=atom_next_sentence(text,cursor);
+            const std::string sentence=frontend_.next_sentence(text,cursor);
             const uint32_t started=runtime_now_ms(),frontend_cycles=runtime_now_cycles();
             auto front=frontend_.process(sentence);
-            std::fprintf(stderr,"[AtomStage] sentence=%zu tokens=%zu frontend_ms=%u frontend_cycles=%u\n",
+            runtime_log("[AtomStage] sentence=%zu tokens=%zu frontend_ms=%u frontend_cycles=%u\n",
                 ++sentences,front.tokens.size(),runtime_now_ms()-started,runtime_now_cycles()-frontend_cycles);
-            for(const auto& word:front.spelled_words) std::fprintf(stderr,"[AtomFrontend] spelling fallback: %s\n",word.c_str());
+            for(const auto& word:front.spelled_words) runtime_log("[AtomFrontend] spelling fallback: %s\n",word.c_str());
             auto features=model_.predict(front.tokens,params.speaker,params.max_frames);
             std::vector<float> noise;
             AtomFastOptions fast=params.fast; fast.noise_seed=params.seed+static_cast<uint32_t>(sentences-1);
@@ -64,7 +64,7 @@ bool AtomSynthesizer::synthesize(const std::string& text,const AtomSynthParams& 
                 if(std::abs(v)>=1) ++clipped;
             }
             if(clipped) {
-                std::fprintf(stderr,"[Atom] clipping: %zu samples reach +/-1; audio refused\n",clipped);
+                runtime_log("[Atom] clipping: %zu samples reach +/-1; audio refused\n",clipped);
                 return false;
             }
             std::array<float,512> chunk;
@@ -79,16 +79,16 @@ bool AtomSynthesizer::synthesize(const std::string& text,const AtomSynthParams& 
             }
             total_samples+=audio.sum.size();
             const auto memory=atom_memory_stats();
-            std::fprintf(stderr,"[AtomStage] sentence=%zu samples=%zu elapsed_ms=%u tracked_scratch_bytes=%zu tracked_scratch_peak_bytes=%zu\n",
+            runtime_log("[AtomStage] sentence=%zu samples=%zu elapsed_ms=%u tracked_scratch_bytes=%zu tracked_scratch_peak_bytes=%zu\n",
                 sentences,audio.sum.size(),runtime_now_ms()-started,memory.current_bytes,memory.peak_bytes);
             mem_trace_heap("Atom sentence complete");
         }
         const uint32_t elapsed=runtime_now_ms()-total_started;
-        std::fprintf(stderr,"[AtomStage] total_samples=%zu elapsed_ms=%u RTF=%.5f\n",
+        runtime_log("[AtomStage] total_samples=%zu elapsed_ms=%u RTF=%.5f\n",
             total_samples,elapsed,total_samples?elapsed*24.0/total_samples:0);
         return total_samples!=0&&!runtime_cancelled();
     } catch(const std::exception& error) {
-        std::fprintf(stderr,"[Atom] synthesis failed: %s\n",error.what()); return false;
+        runtime_log("[Atom] synthesis failed: %s\n",error.what()); return false;
     }
 }
 } // namespace inflect

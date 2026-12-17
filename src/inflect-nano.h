@@ -59,6 +59,9 @@ struct RuntimeConfig {
     void* (*scratch_alloc)(size_t bytes, ScratchMemoryKind kind) = nullptr;
     void (*scratch_free)(void* ptr) = nullptr;
     void (*trace_heap)(const char* label) = nullptr;
+    // Receives each synthesis log line (null: stderr), so a device can print
+    // them after the timed work rather than during it.
+    void (*log)(const char* line) = nullptr;
     // Return false when this platform cannot report the requested heap.
     bool (*scratch_memory_info)(ScratchMemoryKind kind,
                                 size_t* free_bytes, size_t* largest_block) = nullptr;
@@ -121,6 +124,7 @@ uint32_t runtime_now_cycles();
 void* runtime_alloc_scratch(size_t bytes, ScratchMemoryKind kind);
 void runtime_free_scratch(void* ptr);
 void runtime_trace_heap(const char* label);
+void runtime_log(const char* format, ...) __attribute__((format(printf, 1, 2)));
 
 // 16-byte aligned scratch, by default in internal RAM when available.
 struct ScratchBuffer {

@@ -7,8 +7,8 @@ needs no Python and no network.
 
 | Model | Languages and voices | Time to speech | RTF | Peak RAM | Download size | License |
 | --- | --- | --- | --- | --- | --- | --- |
-| [Inflect Atom v3](https://huggingface.co/remixerdec/Inflect-Atom-v3-GGUF) | English: x6 | 1.4 s cold, 0.8 s warm | 0.83 | 2.5 MB | 0.64 MB + 8.25 MB lexicon | Apache-2.0 |
-| [Chotu-TTS v0.3](https://huggingface.co/remixerdec/Chotu-TTS-v0.3-GGUF) | English: x8 | 1.6 s warm, 2.1 s cold | 1.15 | 2.4 MB | 0.75 MB + 8.25 MB lexicon | Apache-2.0 |
+| [Inflect Atom v3](https://huggingface.co/remixerdec/Inflect-Atom-v3-GGUF) | English: x6 | 1.4 s cold, 0.8 s warm | 0.72 | 2.5 MB | 0.64 MB + 8.25 MB lexicon | Apache-2.0 |
+| [Chotu-TTS v0.3](https://huggingface.co/remixerdec/Chotu-TTS-v0.3-GGUF) | English: x8 | 1.2 s warm, 1.7 s cold | 0.92–1.10<br>depending on voice | 2.4 MB | 0.75 MB + 8.25 MB lexicon | Apache-2.0 |
 | [sanoTTS Piperlite](https://huggingface.co/remixerdec/SanoTTS-GGUF) | English: x4; Vietnamese: x1; Indonesian: x1; Russian: x2 | 3.0 s | N/A | 2.4 MB | 0.34–1.12 MB per voice + lexicon | GPL-3.0 |
 | [Inflect-Nano v1](https://huggingface.co/remixerdec/Inflect-Nano-v1-GGUF) | English | 3.5 s Griffin-Lim<br>15.3 s neural | N/A | 1.3 MB Griffin-Lim<br>4.7 MB neural | 2.9 MB + 2.5 MB dictionary | Apache-2.0 |
 | [Inflect-Nano v2](https://huggingface.co/remixerdec/Inflect-Nano-v2-GGUF) | English | 20.1 s | N/A | 6.4 MB | 2.50 MB + 1.6 MB lexicon | Apache-2.0 |
@@ -27,15 +27,22 @@ CPU inference is supported, including the low-memory ESP32-S3 path.
 
 ## Layout
 
-- `src/`: runtime and CLI
-- `tools/`: fallback build and parity helpers, conversion scripts
-- `tools/convert.py`: v1 PyTorch checkpoint to GGUF conversion
-- `tools/convert_v2.py`: v2 checkpoint conversion and GGUF quantization
-- `tools/compile_cmudict.py`: compile `cmudict.rep` into `cmudict.bin`
-- `tools/compile-v2-lexicon.py`: compile the v2 eSpeak lexicon into `lexicon.bin`
-- `tools/convert_sano.py`: convert a canonical sanoTTS Piperlite GGUF
-- `tools/compile-sano-lexicon.py`: compile a Piper phoneme lexicon for Sano
-- `ggml/`: vendored GGML submodule
+```text
+src/                             runtime and CLI
+ggml/                            vendored GGML submodule
+tools/                           build, parity and debug helpers
+tools/convert.py                 Inflect v1: PyTorch checkpoint to GGUF
+tools/compile_cmudict.py         Inflect v1: cmudict.rep to cmudict.bin
+tools/convert_v2.py              Inflect v2: checkpoint to GGUF, quantization
+tools/compile-v2-lexicon.py      Inflect v2: eSpeak lexicon to lexicon.bin
+tools/convert_sano.py            Sano: canonical Piperlite GGUF conversion
+tools/compile-sano-lexicon.py    Sano: Piper phoneme lexicon
+tools/convert_atom.py            Inflect Atom: export to lossless F32 GGUF
+tools/quantize_atom.py           Inflect Atom: Q4_0 and Q2_K from the F32 GGUF
+tools/compile-atom-lexicon.py    Inflect Atom, Chotu: Misaki dictionaries to lexicon.alx
+tools/convert_chotu.py           Chotu: ONNX export to lossless F32 GGUF
+tools/quantize_chotu.py          Chotu: Q8_0, Q4_0 and Q2_K from the F32 GGUF
+```
 
 ## Build
 
@@ -179,7 +186,8 @@ so passing it to Griffin-Lim would not be a valid alternate decoder.
 
 Atom has no neural vocoder: a 157K-parameter network predicts pitch and
 spectral envelopes, and DSP renders the audio. It streams audio while it
-synthesizes and reaches faster than realtime on the ESP32-S3.
+synthesizes and reaches faster than realtime on the ESP32-S3, where it is the
+fastest and the recommended model.
 
 ```bash
 ./build/<os>-<arch>/nanovoice \
@@ -197,8 +205,8 @@ weight-tied transformer predicts durations and acoustic features, and a small
 ConvNeXt network drives a pulse-and-noise vocoder, so no neural waveform decoder
 is needed. Output is 24 kHz. The GGUF is converted from the fp32 export and can
 be quantized to as little as 0.43 MB. Chotu shares Atom's phoneme vocabulary and
-lexicon. On the ESP32-S3 it runs at 1.15 RTF, slightly slower than realtime, and
-playback starts before synthesis finishes.
+lexicon. On the ESP32-S3 it runs at about realtime (RTF 0.92–1.10, the upper
+end on some long sentences), and playback starts before synthesis finishes.
 
 ```bash
 ./build/<os>-<arch>/nanovoice \

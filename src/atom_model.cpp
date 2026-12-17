@@ -358,9 +358,11 @@ float half_to_float(uint16_t h) {
         const float value = static_cast<float>(h & 0x3ff) * 5.9604644775390625e-8f;
         return h & 0x8000 ? -value : value;
     }
-    return __builtin_bit_cast(float, (static_cast<uint32_t>(h & 0x8000) << 16) |
-                                     ((static_cast<uint32_t>(h & 0x7fff) << 13) + (112u << 23)));
+    return bits_float((static_cast<uint32_t>(h & 0x8000) << 16) |
+                      ((static_cast<uint32_t>(h & 0x7fff) << 13) + (112u << 23)));
 }
+
+} // namespace
 
 // Writes row o of w as floats to dst[0, w.in). F16, Q8_0 and Q4_0 are
 // expanded here, compiled for speed, to exactly the values of ggml's
@@ -368,7 +370,7 @@ float half_to_float(uint16_t h) {
 // The S3 runs instructions in source order and stalls when a load or float
 // result is used by the next instruction, so the loops below do each step for
 // four values before the next.
-void matrix_row(const AtomMatrix& w, int o, float* __restrict dst, float* spill) {
+void atom_matrix_row(const AtomMatrix& w, int o, float* __restrict dst, float* spill) {
     const auto* bytes = static_cast<const uint8_t*>(w.data);
     const auto type = static_cast<ggml_type>(w.type);
     if (w.row_bytes == 0) { // blocks run across rows: expand the covering ones
@@ -379,17 +381,19 @@ void matrix_row(const AtomMatrix& w, int o, float* __restrict dst, float* spill)
         return;
     }
     const uint8_t* row = bytes + static_cast<size_t>(o) * w.row_bytes;
-    auto scale = [](const uint8_t* block) { uint16_t h; std::memcpy(&h, block, 2); return half_to_float(h); };
+    // Halves are read a byte at a time: a 2-byte memcpy of a possibly
+    // unaligned value compiles to a library call on the S3.
+    auto half = [](const uint8_t* p) { return half_to_float(static_cast<uint16_t>(p[0] | p[1] << 8)); };
     switch (type) {
     case GGML_TYPE_F32:
         std::memcpy(dst, row, w.in * sizeof(float));
         return;
     case GGML_TYPE_F16:
-        for (int i = 0; i < w.in; ++i) { uint16_t h; std::memcpy(&h, row + 2 * i, 2); dst[i] = half_to_float(h); }
+        for (int i = 0; i < w.in; ++i) dst[i] = half(row + 2 * i);
         return;
     case GGML_TYPE_Q8_0: // [d: f16][32 x int8]
         for (int b = 0; b * 32 < w.in; ++b, row += 34) {
-            const float d = scale(row);
+            const float d = half(row);
             const auto* q = reinterpret_cast<const int8_t*>(row + 2);
             float* out = dst + b * 32;
             const int end = std::min(32, w.in - b * 32);
@@ -405,17 +409,25 @@ void matrix_row(const AtomMatrix& w, int o, float* __restrict dst, float* spill)
         return;
     case GGML_TYPE_Q4_0: // [d: f16][16 bytes: values j (low) and j + 16 (high), minus 8]
         // The 16 possible values of a block are computed once; each value is
-        // then an integer table load and store.
+        // then an integer table load and store. The table is stored as floats
+        // and read as integers: converting each float to its bits went
+        // through the stack.
         for (int b = 0; b * 32 < w.in; ++b, row += 18) {
-            const float d = scale(row);
-            static constexpr float kLevels[16] = {-8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7};
-            uint32_t table[16];
-            for (int g = 0; g < 16; g += 4) FOUR_LANES table[g + l] = __builtin_bit_cast(uint32_t, kLevels[g + l] * d);
-            using Bits = uint32_t __attribute__((may_alias)); // stored into float memory
+            const float d = half(row);
+            // Exactly ggml's (q - 8) * d, without constants: doubling is
+            // exact, each sum below rounds once as the product would, and
+            // (-k) * d is -(k * d). 7 * d stays a product (8d - d would turn
+            // a -0 scale's -0 into +0).
+            const float d2 = d + d, d3 = d2 + d, d4 = d2 + d2, d5 = d4 + d, d6 = d3 + d3, d7 = 7.0f * d,
+                        d8 = d4 + d4;
+            const float levels[16] = {-d8, -d7, -d6, -d5, -d4, -d3, -d2, -d, 0.0f * d, d, d2, d3, d4, d5, d6, d7};
+            using Bits = uint32_t __attribute__((may_alias)); // float memory moved as integers
+            const auto* table = reinterpret_cast<const Bits*>(levels);
             auto* out = reinterpret_cast<Bits*>(dst + b * 32);
             const uint8_t* q = row + 2;
             const int end = std::min(32, w.in - b * 32);
             if (end == 32) {
+                _Pragma("GCC unroll 4") // no loop counter (it was kept on the stack)
                 for (int j = 0; j < 16; j += 4) {
                     uint32_t v[4], low[4], high[4];
                     FOUR_LANES v[l] = q[j + l];
@@ -435,8 +447,6 @@ void matrix_row(const AtomMatrix& w, int o, float* __restrict dst, float* spill)
         return;
     }
 }
-
-} // namespace
 
 // c[m][k] = a[m][n] . b[n][k], each output summed in order over n. On device
 // esp-dsp's S3 matrix product: 16 multiply-adds per 21 instructions, for
@@ -471,8 +481,6 @@ float dot(const float* x, const float* w, int n) {
     return v;
 }
 
-std::atomic<uint64_t> g_fill_cycles{0}, g_expand_cycles{0}, g_dot_cycles{0}, g_macs{0};
-
 // Outputs [o0, o1) for the tile xt [stride][height] (inputs transposed,
 // zero-padded; `count` rows are real). Four outputs per pass: their weight
 // rows are expanded contiguously into a small internal buffer and multiply
@@ -492,13 +500,9 @@ void matrix_tile(const AtomMatrix& w, const float* xt, size_t height, size_t cou
                              type != GGML_TYPE_Q4_0))
         spill_buffer = std::make_unique<ScratchBuffer>((w.in + 512) * sizeof(float), ScratchMemoryKind::Psram);
     float* spill = spill_buffer ? static_cast<float*>(spill_buffer->data) : nullptr;
-    uint64_t expand_cycles = 0, dot_cycles = 0;
     for (int c0 = o0; c0 < o1; c0 += kChunk) {
         const int width = std::min(kChunk, o1 - c0);
-        const uint32_t mark = runtime_now_cycles();
-        for (int j = 0; j < width; ++j) matrix_row(w, c0 + j, weights + j * stride, spill);
-        const uint32_t expanded = runtime_now_cycles();
-        expand_cycles += expanded - mark;
+        for (int j = 0; j < width; ++j) atom_matrix_row(w, c0 + j, weights + j * stride, spill);
         atom_multiply(weights, xt, results, kChunk, static_cast<int>(stride), static_cast<int>(height));
         for (size_t t = 0; t < count; ++t) {
             float* dst = y + t * w.out + c0;
@@ -508,101 +512,17 @@ void matrix_tile(const AtomMatrix& w, const float* xt, size_t height, size_t cou
                 dst[j] = accumulate ? dst[j] + v : v;
             }
         }
-        dot_cycles += runtime_now_cycles() - expanded;
     }
-    g_expand_cycles += expand_cycles;
-    g_dot_cycles += dot_cycles;
-    g_macs += static_cast<uint64_t>(count) * w.in * (o1 - o0);
 }
 } // namespace
-
-// Temporary device diagnostic: kernel costs in isolation, printed once.
-void atom_kernel_benchmark() {
-    constexpr int n = 160, calls = 64;
-    ScratchBuffer internal(8 * n * sizeof(float)), psram(256 * n * sizeof(float), ScratchMemoryKind::Psram);
-    auto* x = static_cast<float*>(internal.data);
-    auto* far = static_cast<float*>(psram.data);
-    for (int i = 0; i < 2 * n; ++i) x[i] = 0.001f * i;
-    for (int i = 0; i < 256 * n; ++i) far[i] = 0.002f * (i % 977);
-    volatile float sink = 0;
-    auto per_mac = [&](const float* w, int row_step) {
-        const uint32_t start = runtime_now_cycles();
-        float total = 0;
-        for (int i = 0; i < calls; ++i) total += dot(x, w + i * row_step * n, n);
-        sink = sink + total;
-        return static_cast<float>(runtime_now_cycles() - start) / (calls * n);
-    };
-    // Reading 128 KB of other PSRAM evicts everything from the data cache.
-    ScratchBuffer flush(131072, ScratchMemoryKind::Psram);
-    std::memset(flush.data, 0, 131072);
-    auto evict = [&] {
-        uint32_t total = 0;
-        for (size_t i = 0; i < 131072 / 4; i += 4) total += static_cast<const volatile uint32_t*>(flush.data)[i];
-        sink = sink + static_cast<float>(total);
-    };
-    const float in_internal = per_mac(x + n, 0);
-    per_mac(far + 255 * n, 0); // warm one PSRAM row
-    const float in_cache = per_mac(far + 255 * n, 0);
-    evict();
-    const float streamed = per_mac(far, 1);
-    // The matrix kernel's shape: 8 input rows (internal) x [160][8] weights (cached PSRAM).
-    float results[64];
-    atom_multiply(x, far + 128 * n, results, 8, n, 8);
-    uint32_t start = runtime_now_cycles();
-    for (int i = 0; i < 8; ++i) atom_multiply(x, far + 128 * n, results, 8, n, 8);
-    const float product = static_cast<float>(runtime_now_cycles() - start) / (8 * 8 * 8 * n);
-    sink = sink + results[0];
-    // Stores 32 bytes apart (one per cache line), as a transposing write does.
-    auto scatter = [&](float* buffer) {
-        const uint32_t begin = runtime_now_cycles();
-        for (int pass = 0; pass < 4; ++pass)
-            for (int i = 0; i < 256; ++i) buffer[i * 8 + pass] = static_cast<float>(i);
-        return static_cast<float>(runtime_now_cycles() - begin) / 1024;
-    };
-    const float scatter_psram = scatter(far + 64 * n);
-    ScratchBuffer internal_scatter(256 * 8 * sizeof(float));
-    const float scatter_internal = scatter(static_cast<float*>(internal_scatter.data));
-    // Q4_0 expansion of 160-wide rows: one row repeated (cached), and rows
-    // 0..255 of 1024 (evicted by the later ones: streamed from PSRAM).
-    constexpr int kRows = 1024, kRowBytes = 5 * 18;
-    ScratchBuffer packed(kRows * kRowBytes, ScratchMemoryKind::Psram);
-    auto* bytes = static_cast<uint8_t*>(packed.data);
-    for (int i = 0; i < kRows * kRowBytes; ++i) bytes[i] = i % 18 == 1 ? 0x3c : static_cast<uint8_t>(i * 37);
-    const AtomMatrix q4{bytes, GGML_TYPE_Q4_0, n, kRows, kRowBytes};
-    auto expand = [&](int row_step) {
-        const uint32_t begin = runtime_now_cycles();
-        for (int i = 0; i < 256; ++i) matrix_row(q4, i * row_step + (row_step ? 0 : kRows - 1), x + 4 * n, nullptr);
-        return static_cast<float>(runtime_now_cycles() - begin) / (256 * n);
-    };
-    evict();
-    const float expand_streamed = expand(1), expand_cached = expand(0);
-    start = runtime_now_cycles();
-    float total = 0;
-    for (int i = 0; i < 256; ++i) total += x[i] / (x[i + 1] + 1.0f);
-    const float division = static_cast<float>(runtime_now_cycles() - start) / 256;
-    start = runtime_now_cycles();
-    for (int i = 0; i < 256; ++i) total += fast_exp(x[i]);
-    const float exponential = static_cast<float>(runtime_now_cycles() - start) / 256;
-    sink = sink + total;
-    std::fprintf(stderr, "[AtomBench] dot160 cycles/MAC internal=%.2f psram_cached=%.2f psram_streamed=%.2f;"
-                 " matrix 8x160x8 cycles/MAC=%.2f; scattered store cycles psram=%.1f internal=%.1f;"
-                 " q4_0 expand cycles/value cached=%.1f streamed=%.1f; cycles per division=%.1f"
-                 " fast_exp=%.1f (loop included)\n", in_internal, in_cache, streamed, product,
-                 scatter_psram, scatter_internal, expand_cached, expand_streamed, division,
-                 exponential);
-}
-
-AtomMatrixProfile atom_matrix_profile() {
-    return {g_fill_cycles.exchange(0), g_expand_cycles.exchange(0), g_dot_cycles.exchange(0), g_macs.exchange(0)};
-}
 
 // Inputs are loaded in balanced tiles of at most 32 rows, transposed into
 // internal RAM when available: every output reads the whole tile, which would
 // otherwise come from PSRAM through the data cache. Weight rows are expanded
 // once per tile, so tiles are as tall as a 28 KB internal budget allows for
-// the tile (at most 20 KB) and both cores' four expanded weight rows. Within a ParallelScope both cores load half of
-// each tile and compute half of its outputs. Results do not depend on tiling
-// or the split.
+// the tile (at most 20 KB) and both cores' four expanded weight rows. Within
+// a ParallelScope both cores load half of each tile and compute half of its
+// outputs. Results do not depend on tiling or the split.
 void atom_matrix(const AtomMatrix& w, int rows, const AtomRowLoader& load, const float* bias,
                  bool accumulate, float* y) {
     if (rows < 1) return;
@@ -620,14 +540,12 @@ void atom_matrix(const AtomMatrix& w, int rows, const AtomRowLoader& load, const
     for (size_t t = 0; t < static_cast<size_t>(rows); t += tile) {
         const size_t count = std::min(tile, rows - t);
         auto fill = [&](int r0, int r1) {
-            const uint32_t mark = runtime_now_cycles();
             ScratchBuffer row_buffer(w.in * sizeof(float));
             auto* row = static_cast<float*>(row_buffer.data);
             for (int r = r0; r < r1; ++r) {
                 load(static_cast<int>(t) + r, row);
                 for (int c = 0; c < w.in; ++c) xt[c * height + r] = row[c];
             }
-            g_fill_cycles += runtime_now_cycles() - mark;
         };
         auto compute = [&](int o0, int o1) {
             matrix_tile(w, xt, height, count, stride, o0, o1, bias, accumulate, y + t * w.out);

@@ -13,6 +13,7 @@
 #include "inference_runtime.h"
 #include "utils.h"
 #include "../ggml/include/ggml-cpu.h"
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <chrono>
@@ -107,6 +108,16 @@ void runtime_trace_heap(const char* label) {
     if (g_runtime_config.trace_heap) {
         g_runtime_config.trace_heap(label);
     }
+}
+
+void runtime_log(const char* format, ...) {
+    char line[320];
+    va_list args;
+    va_start(args, format);
+    std::vsnprintf(line, sizeof(line), format, args);
+    va_end(args);
+    if (g_runtime_config.log) g_runtime_config.log(line);
+    else std::fputs(line, stderr);
 }
 
 bool runtime_cancelled() {

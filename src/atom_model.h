@@ -50,17 +50,14 @@ struct AtomMatrix {
     int in = 0, out = 0;
     size_t row_bytes = 0;
 };
+// Writes row o of w as floats to dst[0, w.in), exactly as ggml's to_float;
+// `spill` (w.in + 512 floats) serves types other than F32/F16/Q8_0/Q4_0.
+void atom_matrix_row(const AtomMatrix& w, int o, float* dst, float* spill);
 // Writes input row r (`in` floats) to `row`; called from both cores.
 using AtomRowLoader = std::function<void(int r, float* row)>;
 // y[rows, out] = (accumulate ? y : 0) + load(...) . w^T + bias (bias may be null).
 void atom_matrix(const AtomMatrix& w, int rows, const AtomRowLoader& load, const float* bias,
                  bool accumulate, float* y);
-// Cycles both cores spent in atom_matrix since the last call (then reset):
-// loading input rows, expanding weight rows, dot products and stores.
-struct AtomMatrixProfile { uint64_t fill_cycles, expand_cycles, dot_cycles, macs; };
-AtomMatrixProfile atom_matrix_profile();
-// Temporary device diagnostic: prints isolated kernel costs once.
-void atom_kernel_benchmark();
 
 struct AtomFeatures {
     int frames = 0;
