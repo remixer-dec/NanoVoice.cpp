@@ -114,8 +114,8 @@ configuration JSON.
 ```bash
 ./build/<os>-<arch>/nanovoice \
   --model-family v2 \
-  --v2-model /path/to/inflect_nano_v2_f32.gguf \
-  --v2-lexicon /path/to/lexicon.bin \
+  --model /path/to/inflect_nano_v2_f32.gguf \
+  --lexicon /path/to/lexicon.bin \
   --speed 1.0 \
   --variation 0.667 \
   --seed 7 \
@@ -163,8 +163,8 @@ Use the existing build and run instructions above with these Sano-specific
 options:
 
 - `--model-family sano`: select the Sano Piperlite runtime
-- `--sano-model /path/to/sano_piperlite.gguf`: load the converted model
-- `--sano-lexicon /path/to/sano_lexicon.snl`: load the compiled lexicon
+- `--model /path/to/sano_piperlite.gguf`: load the converted model
+- `--lexicon /path/to/sano_lexicon.snl`: load the compiled lexicon
 - `--speaking-rate 1.0`: set the Sano speaking rate
 
 ### Griffin-Lim backend
@@ -191,8 +191,8 @@ fastest and the recommended model.
 
 ```bash
 ./build/<os>-<arch>/nanovoice \
-  --atom-model /path/to/atom-v3.gguf \
-  --atom-lexicon /path/to/atom-lexicon.alx \
+  --model /path/to/atom-v3.gguf \
+  --lexicon /path/to/atom-lexicon.alx \
   --voice james \
   -t "Hello world." \
   -o output.wav
@@ -204,14 +204,14 @@ Chotu-TTS is an 806K-parameter streaming model with eight English voices. A
 weight-tied transformer predicts durations and acoustic features, and a small
 ConvNeXt network drives a pulse-and-noise vocoder, so no neural waveform decoder
 is needed. Output is 24 kHz. The GGUF is converted from the fp32 export and can
-be quantized to as little as 0.43 MB. Chotu shares Atom's phoneme vocabulary and
-lexicon. On the ESP32-S3 it runs at about realtime (RTF 0.92–1.10, the upper
-end on some long sentences), and playback starts before synthesis finishes.
+be quantized to as little as 0.42 MB. Chotu shares Atom's phoneme vocabulary and
+lexicon. On the ESP32-S3 it runs at about realtime (RTF 0.92–1.10), and playback starts
+before synthesis finishes.
 
 ```bash
 ./build/<os>-<arch>/nanovoice \
-  --chotu-model /path/to/chotu-v0.3.gguf \
-  --chotu-lexicon /path/to/atom-lexicon.alx \
+  --model /path/to/chotu-v0.3.gguf \
+  --lexicon /path/to/atom-lexicon.alx \
   --voice af_heart \
   -t "Hello world." \
   -o output.wav
