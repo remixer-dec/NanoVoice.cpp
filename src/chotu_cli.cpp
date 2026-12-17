@@ -26,13 +26,13 @@ int chotu_main(int argc, char** argv) {
             else if (option == "-o") output = value();
             else if (option == "-j" || option == "--threads") value();
             else if (option == "--help" || option == "-h") {
-                std::puts("--chotu-model MODEL.gguf (--chotu-lexicon lexicon.alx -t TEXT | --phonemes PHONES)\n"
+                std::puts("--model MODEL.gguf (--lexicon lexicon.alx -t TEXT | --phonemes PHONES)\n"
                           "  --voice af_heart|af_bella|af_nicole|am_adam|am_fenrir|am_michael|bf_emma|bm_lewis\n"
                           "  -o audio.wav");
                 return 0;
             } else throw std::invalid_argument("unknown Chotu option: " + option);
         }
-        if (model_path.empty()) throw std::invalid_argument("--chotu-model is required");
+        if (model_path.empty()) throw std::invalid_argument("--model is required");
         if (text.empty() == phonemes.empty()) throw std::invalid_argument("choose exactly one of -t, --phonemes");
         if (!text.empty() && lexicon_path.empty()) throw std::invalid_argument("text requires --chotu-lexicon");
         const uint32_t start = runtime_now_ms();

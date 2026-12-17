@@ -2,6 +2,7 @@
 #include "utils.h"
 #include "atom_cli.h"
 #include "chotu_cli.h"
+#include "../ggml/include/gguf.h"
 #include <cstdlib>
 #include <cstdio>
 #include <cctype>
@@ -44,8 +45,66 @@ static bool is_griffin_lim_backend(const std::string& backend) {
     return backend == "griffin_lim";
 }
 
+static std::string gguf_architecture(const std::string& path) {
+    gguf_init_params params = {/*no_alloc=*/true, /*ctx=*/nullptr};
+    gguf_context* ctx = gguf_init_from_file(path.c_str(), params);
+    if (!ctx) return "";
+    const int64_t key = gguf_find_key(ctx, "general.architecture");
+    std::string architecture = key >= 0 ? gguf_get_val_str(ctx, key) : "";
+    gguf_free(ctx);
+    return architecture;
+}
+
+// --model and --lexicon become the family-specific options named by the GGUF's
+// general.architecture, so each family keeps its own parser.
+static bool resolve_model_args(std::vector<std::string>& args) {
+    struct Family { const char* architecture; const char* model; const char* lexicon; };
+    static const Family families[] = {
+        {"inflect-atom-v3", "--atom-model", "--atom-lexicon"},
+        {"chotu-tts-v0.3", "--chotu-model", "--chotu-lexicon"},
+        {"inflect-v2", "--v2-model", "--v2-lexicon"},
+        {"sanotts-piperlite", "--sano-model", "--sano-lexicon"},
+        {"inflect-acoustic", "-a", "-d"},
+    };
+    std::string model;
+    bool lexicon = false;
+    for (size_t i = 1; i < args.size(); ++i) {
+        for (const Family& family : families) {
+            // v1's -a/-d are its only options (with -v), not deprecated.
+            if (family.model[1] == '-' &&(args[i] == family.model || args[i] == family.lexicon))
+                fprintf(stderr, "Warning: %s is deprecated; use %s\n", args[i].c_str(),
+                        args[i] == family.model ? "--model" : "--lexicon");
+        }
+        if (args[i] == "--model" && i + 1 < args.size()) model = args[i + 1];
+        if (args[i] == "--lexicon") lexicon = true;
+    }
+    if (model.empty()) {
+        if (lexicon) fprintf(stderr, "--lexicon requires --model\n");
+        return !lexicon;
+    }
+    const std::string architecture = gguf_architecture(model);
+    for (const Family& family : families) {
+        if (architecture != family.architecture) continue;
+        for (size_t i = 1; i < args.size(); ++i) {
+            if (args[i] == "--model") args[i] = family.model;
+            else if (args[i] == "--lexicon") args[i] = family.lexicon;
+        }
+        return true;
+    }
+    fprintf(stderr, "Unknown or unreadable model: %s (architecture '%s')\n",
+            model.c_str(), architecture.c_str());
+    return false;
+}
+
 int main(int argc, char** argv) {
     using namespace inflect;
+
+    std::vector<std::string> arg_strings(argv, argv + argc);
+    if (!resolve_model_args(arg_strings)) return 1;
+    std::vector<char*> arg_pointers;
+    for (std::string& arg : arg_strings) arg_pointers.push_back(arg.data());
+    arg_pointers.push_back(nullptr);
+    argv = arg_pointers.data();
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--atom-model") == 0 ||
