@@ -35,8 +35,8 @@
 #define INFLECT_ACOUSTIC_SKIP_POSTNET 0
 #endif
 
-#define INFLECT_STRINGIFY_IMPL(x) #x
-#define INFLECT_STRINGIFY(x) INFLECT_STRINGIFY_IMPL(x)
+#define TTS_STRINGIFY_IMPL(x) #x
+#define TTS_STRINGIFY(x) TTS_STRINGIFY_IMPL(x)
 
 namespace inflect {
 
@@ -126,7 +126,7 @@ bool runtime_cancelled() {
                g_runtime_config.cancellation_user);
 }
 
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
 void runtime_cooperate() {
     if (g_runtime_config.cooperate) {
         g_runtime_config.cooperate();
@@ -381,7 +381,7 @@ const char* runtime_backend_label() {
 }
 
 static std::string debug_dump_dir() {
-    const char* dir = std::getenv("INFLECT_DUMP_DIR");
+    const char* dir = std::getenv("TTS_DUMP_DIR");
     return (dir && dir[0]) ? std::string(dir) : std::string();
 }
 
@@ -399,7 +399,7 @@ static std::string normalize_selector(std::string value) {
 }
 
 static std::string build_vocoder_backend() {
-    return normalize_selector(INFLECT_STRINGIFY(INFLECT_VOCODER_BACKEND));
+    return normalize_selector(TTS_STRINGIFY(INFLECT_VOCODER_BACKEND));
 }
 
 static std::string selected_vocoder_backend(const SynthParams& params) {
@@ -467,7 +467,7 @@ static void debug_save_i32(const std::string& dir, const std::string& name,
 }
 
 static bool backend_abort_callback(void*) {
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
     runtime_cooperate();
 #endif
     return runtime_cancelled();
@@ -528,7 +528,7 @@ Synthesizer::~Synthesizer() = default;
 bool Synthesizer::load_acoustic(const std::string& path) {
     acoustic_path_ = path;
     acoustic_loader_ = std::make_unique<ModelLoader>();
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
     static const std::vector<std::string> encoder_prefixes = {
         "phone.", "tone.", "lang.", "speaker.weight", "speaker_proj.",
         "encoder.", "duration_head.", "energy_head.", "bright_head.",
@@ -561,7 +561,7 @@ bool Synthesizer::load_acoustic(const std::string& path) {
     sample_rate_ = cfg.sample_rate;
 
     acoustic_ = std::make_unique<AcousticModel>(cfg);
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
     const bool ok = acoustic_->load_encoder(*acoustic_loader_);
 #else
     const bool ok = acoustic_->load(*acoustic_loader_);
@@ -575,7 +575,7 @@ bool Synthesizer::load_acoustic(const std::string& path) {
 }
 
 bool Synthesizer::load_vocoder(const std::string& path) {
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
     deferred_vocoder_path_ = path;
     vocoder_.reset();
     vocoder_loader_.reset();
@@ -613,7 +613,7 @@ bool Synthesizer::load_cmudict(const std::string& path) {
 bool Synthesizer::load_v2(const std::string& model_path,
                           const std::string& lexicon_path) {
     auto loader = std::make_unique<ModelLoader>();
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
     static const std::vector<std::string> duration_prefixes = {
         "enc_p.", "dp.",
     };
@@ -631,7 +631,7 @@ bool Synthesizer::load_v2(const std::string& model_path,
         return false;
     }
     auto model = std::make_unique<V2Model>();
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
     if (!model->load_duration(*loader)) return false;
 #else
     if (!model->load(*loader)) return false;
@@ -747,7 +747,7 @@ bool Synthesizer::synthesize_sano_streaming(
         while (cursor < text.size() && std::isspace(static_cast<unsigned char>(text[cursor])))
             ++cursor;
         if (cursor == text.size()) break;
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
         runtime_cooperate();
 #endif
         if (runtime_cancelled()) return false;
@@ -919,7 +919,7 @@ void Synthesizer::synthesize_v2_blanked_tokens_streaming(
     const std::vector<float>* fixed_noise
 ) {
     if (!g_backend || !callback
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
         || v2_model_path_.empty()
 #else
         || !v2_model_
@@ -946,7 +946,7 @@ void Synthesizer::synthesize_v2_blanked_tokens_streaming(
         }
     }
     InferenceThreadpoolScope threadpool(g_backend, g_backend_threads);
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
     if (!v2_model_ || !v2_loader_) {
         static const std::vector<std::string> duration_prefixes = {
             "enc_p.", "dp.",
@@ -966,7 +966,7 @@ void Synthesizer::synthesize_v2_blanked_tokens_streaming(
     const uint32_t duration_started_ms = runtime_now_ms();
     V2DurationFlowOutput latent = v2_model_->duration_and_flow(
         tokens, params.speed, params.variation, params.seed, fixed_noise,
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
         false
 #else
         true
@@ -979,7 +979,7 @@ void Synthesizer::synthesize_v2_blanked_tokens_streaming(
             latent.frames,
             latent.channels);
     if (runtime_cancelled()) {
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
         v2_model_.reset();
         v2_loader_.reset();
         mem_release_to_os();
@@ -988,13 +988,13 @@ void Synthesizer::synthesize_v2_blanked_tokens_streaming(
         return;
     }
     if (latent.frames <= 0) {
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
         v2_model_.reset();
         v2_loader_.reset();
 #endif
         return;
     }
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
     const bool use_staged_decoder =
         latent.channels >= 192;
     const bool group_flow_weights = !use_staged_decoder;
@@ -1093,7 +1093,7 @@ void Synthesizer::synthesize_v2_blanked_tokens_streaming(
     }
 #endif
     V2FadeSink sink{std::move(callback)};
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
     if (use_staged_decoder) {
         if (!v2_model_->decode_staged(
                 v2_model_path_,
@@ -1123,7 +1123,7 @@ void Synthesizer::synthesize_v2_blanked_tokens_streaming(
         [&](const float* samples, size_t count) { sink.write(samples, count); });
 #endif
     sink.finish();
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
     v2_model_.reset();
     v2_loader_.reset();
     mem_release_to_os();
@@ -1281,7 +1281,7 @@ void Synthesizer::synthesize_streaming(
         fprintf(stderr, "[Synthesizer] Encoder stopped\n");
         return;
     }
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
     mem_release_to_os();
 #endif
     mem_trace_rss("after encoder");
@@ -1319,7 +1319,7 @@ void Synthesizer::synthesize_streaming(
     auto features = acoustic_->length_regulate(
         enc_out, params.length_scale, params.pitch_scale, params.energy_scale
     );
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
     mem_release_to_os();
 #endif
     mem_trace_rss("after length regulation");
@@ -1338,7 +1338,7 @@ void Synthesizer::synthesize_streaming(
                        "[" + std::to_string(features.hidden) + "," + std::to_string(features.n_frames) + "]");
     }
 
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
     enc_out = EncoderOutput{};
     acoustic_.reset();
     acoustic_loader_->release_selected();
@@ -1396,7 +1396,7 @@ void Synthesizer::synthesize_streaming(
                        "[" + std::to_string(n_mels) + "," + std::to_string(n_frames) + "]");
     }
 
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
     features = RegulatedFeatures{};
     acoustic_.reset();
     acoustic_loader_.reset();

@@ -28,7 +28,7 @@ public:
     bool load_duration(ModelLoader& loader);
     bool load_flow_block(ModelLoader& loader, int flow_index);
     bool load_decoder(ModelLoader& loader);
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
     bool prepare_staged_decoder();
 #endif
     V2DurationFlowOutput duration_and_flow(
@@ -49,7 +49,7 @@ public:
         ggml_backend_t backend,
         AudioCallback callback
     );
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
     bool decode_staged(
         const std::string& model_path,
         const std::vector<float>& latent,

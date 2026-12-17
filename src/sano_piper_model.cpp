@@ -19,7 +19,7 @@ namespace inflect {
 namespace {
 
 #ifndef INFLECT_SANO_MAX_FRAMES
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
 #define INFLECT_SANO_MAX_FRAMES 1024
 #else
 #define INFLECT_SANO_MAX_FRAMES 0
@@ -271,7 +271,7 @@ std::vector<float> read_output(
     std::fprintf(stderr, "[SanoStage] %s values=%zu compute_copy_ms=%u\n",
                  label, result.size(),
                  static_cast<unsigned>(runtime_now_ms() - started));
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
     mem_release_to_os();
 #endif
     return result;
@@ -491,7 +491,7 @@ std::vector<float> run_frame_stage(
 
     // The expanded graph input now owns everything needed from token context.
     std::vector<float>().swap(token_context);
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
     mem_release_to_os();
 #endif
     std::vector<float> result =

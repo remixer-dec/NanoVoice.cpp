@@ -152,7 +152,7 @@ bool TextFrontend::load_cmudict(const std::string& path) {
     dict_count_ = count;
     legacy_phone_ids_ = legacy_phone_ids;
     flash_cmu_ = env_flag_enabled("INFLECT_FLASH_CMU");
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
     flash_cmu_ = true;
 #endif
     if (flash_cmu_) {

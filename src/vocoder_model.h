@@ -155,7 +155,7 @@ public:
         AudioCallback callback
     );
 
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
     bool vocode_staged(
         const std::string& model_path,
         const std::vector<float>& mel,
@@ -206,7 +206,7 @@ private:
         ggml_tensor* mel
     );
 
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
     bool load_pre_stage(ModelLoader& loader);
     bool load_upsample_stage(ModelLoader& loader, int stage);
     bool load_post_stage(ModelLoader& loader);

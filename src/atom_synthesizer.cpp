@@ -37,7 +37,7 @@ bool AtomSynthesizer::synthesize(const std::string& text,const AtomSynthParams& 
             while(cursor<text.size()&&std::isspace(static_cast<unsigned char>(text[cursor]))) ++cursor;
             if(cursor==text.size()) break;
             if(runtime_cancelled()) return false;
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
             runtime_cooperate();
 #endif
             const std::string sentence=frontend_.next_sentence(text,cursor);
@@ -73,7 +73,7 @@ bool AtomSynthesizer::synthesize(const std::string& text,const AtomSynthParams& 
                 const size_t count=std::min(chunk.size(),audio.sum.size()-offset);
                 std::copy_n(audio.sum.data()+offset,count,chunk.data());
                 callback(chunk.data(),count);
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
                 runtime_cooperate();
 #endif
             }

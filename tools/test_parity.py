@@ -252,7 +252,7 @@ def legacy_main(argv: list[str] | None = None) -> int:
             str(wav_path),
         ],
         cwd=tts_dir,
-        env={"INFLECT_DUMP_DIR": str(cpp_dir)},
+        env={"TTS_DUMP_DIR": str(cpp_dir)},
     )
 
     metrics: list[Metric] = []
@@ -385,7 +385,7 @@ def atom_main(argv: list[str]) -> int:
                "--token-file", str((source / "tokens.txt").resolve()), "--atom-predict-only"]
         if not weights_checked:
             cmd.append("--atom-dump-weights")
-        run(cmd, root, {"INFLECT_DUMP_DIR": str(native.resolve())})
+        run(cmd, root, {"TTS_DUMP_DIR": str(native.resolve())})
         metrics = compare(source, native, "network")
         if not weights_checked:
             weights = comparator["atom_compare_weights"](args.gguf.with_suffix(".manifest.json"), native)
@@ -398,7 +398,7 @@ def atom_main(argv: list[str]) -> int:
                  "--atom-features-dir", str(source.resolve()),
                  "--noise-file", str((source / "noise.f32").resolve()), "--atom-dsp", "exact",
                  "-o", str((exact / "audio.wav").resolve())], root,
-                {"INFLECT_DUMP_DIR": str(exact.resolve())})
+                {"TTS_DUMP_DIR": str(exact.resolve())})
             metrics.extend(compare(source, exact, "dsp"))
         ok = all(v["ok"] for v in metrics)
         results.append(dict(case=name, metrics=metrics, ok=ok))
@@ -434,9 +434,9 @@ def atom_quantize_probe(args, root, comparator) -> int:
     def execute(command, directory=None):
         env = os.environ.copy()
         if directory:
-            env["INFLECT_DUMP_DIR"] = str(directory)
+            env["TTS_DUMP_DIR"] = str(directory)
         else:
-            env.pop("INFLECT_DUMP_DIR", None)
+            env.pop("TTS_DUMP_DIR", None)
         result = subprocess.run(command, cwd=root, env=env, text=True, capture_output=True)
         if result.returncode:
             raise RuntimeError(result.stderr)
@@ -531,7 +531,7 @@ def atom_sweep(args, root, comparator, cases) -> int:
                     "--noise-file", str((source / "noise.f32").resolve()),
                     "-o", str((temp / "audio.wav").resolve())]
             environment = os.environ.copy()
-            environment["INFLECT_DUMP_DIR"] = str(temp.resolve())
+            environment["TTS_DUMP_DIR"] = str(temp.resolve())
             subprocess.run(base + ["--atom-dsp", "exact"], cwd=root, env=environment,
                            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             reference = {branch: read(temp / (branch + ".f32"), "f32")

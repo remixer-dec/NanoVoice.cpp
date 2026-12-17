@@ -11,9 +11,9 @@
 #include <stdexcept>
 #if __has_include(<esp_dsp.h>)
 #include <esp_dsp.h>
-#define INFLECT_HAS_ESP_DSP 1
+#define HAS_ESP_DSP 1
 #else
-#define INFLECT_HAS_ESP_DSP 0
+#define HAS_ESP_DSP 0
 #endif
 
 // Arduino builds sketches at -Os; these inner loops dominate Chotu's device
@@ -97,7 +97,7 @@ std::vector<float> rope_table(int rows, int64_t pos0, const Values& freq) {
 // would wait on each multiply-add's latency. On device, esp-dsp's assembly
 // version (16-byte aligned inputs).
 float dot(const float* a, const float* b, int n) {
-#if INFLECT_HAS_ESP_DSP
+#if HAS_ESP_DSP
     float result;
     if (dsps_dotprod_f32(a, b, &result, n) == ESP_OK) return result;
 #endif

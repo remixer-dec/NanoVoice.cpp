@@ -91,7 +91,7 @@ int atom_main(int argc,char** argv) {
                           "  --noise-file noise.f32 --atom-predict-only --atom-dump-weights -o audio.wav\n"
                           "  Experimental host probes: --atom-precision f32|int8|int8-weights|f16 --atom-activations exact|table\n"
                           "Token files contain native IDs with one leading and trailing zero.\n"
-                          "INFLECT_DUMP_DIR selects lossless debug dumps. Exact output refuses clipping.");
+                          "TTS_DUMP_DIR selects lossless debug dumps. Exact output refuses clipping.");
                 return 0;
             } else throw std::invalid_argument("unknown Atom option: "+option);
         }

@@ -13,7 +13,7 @@ set(GGML_BLAS OFF CACHE BOOL "" FORCE)
 set(GGML_CUDA OFF CACHE BOOL "" FORCE)
 set(GGML_METAL OFF CACHE BOOL "" FORCE)
 set(GGML_VULKAN OFF CACHE BOOL "" FORCE)
-option(INFLECT_LOW_MEMORY "Enable compile-time low-memory defaults for edge devices" OFF)
+option(LOW_MEMORY_DEVICE "Enable compile-time low-memory defaults for edge devices" OFF)
 option(INFLECT_SANO_CHUNK_REUSE "Reuse exact Sano decoder overlap results" ON)
 set(INFLECT_SANO_CHUNK_CACHE_BYTES "262144" CACHE STRING "Maximum Sano overlap cache payload bytes")
 if(INFLECT_SANO_CHUNK_REUSE)
@@ -29,27 +29,27 @@ option(INFLECT_V2_ESPEAK_FALLBACK
        "Enable CPU-only eSpeak-ng fallback for V2 words missing from IVL2"
        OFF)
 
-string(TOLOWER "${CMAKE_SYSTEM_NAME}" INFLECT_TARGET_OS)
-if(INFLECT_TARGET_OS STREQUAL "darwin")
-    set(INFLECT_TARGET_OS "macos")
+string(TOLOWER "${CMAKE_SYSTEM_NAME}" TARGET_OS)
+if(TARGET_OS STREQUAL "darwin")
+    set(TARGET_OS "macos")
 endif()
 
-string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" INFLECT_TARGET_ARCH)
-if(INFLECT_TARGET_ARCH STREQUAL "amd64")
-    set(INFLECT_TARGET_ARCH "x86_64")
-elseif(INFLECT_TARGET_ARCH STREQUAL "aarch64")
-    set(INFLECT_TARGET_ARCH "arm64")
+string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" TARGET_ARCH)
+if(TARGET_ARCH STREQUAL "amd64")
+    set(TARGET_ARCH "x86_64")
+elseif(TARGET_ARCH STREQUAL "aarch64")
+    set(TARGET_ARCH "arm64")
 endif()
 
-set(INFLECT_TARGET_TRIPLE "${INFLECT_TARGET_OS}-${INFLECT_TARGET_ARCH}")
+set(TARGET_TRIPLE "${TARGET_OS}-${TARGET_ARCH}")
 
-if(INFLECT_LOW_MEMORY)
-    add_compile_definitions(INFLECT_LOW_MEMORY)
+if(LOW_MEMORY_DEVICE)
+    add_compile_definitions(LOW_MEMORY_DEVICE)
 endif()
 
 add_subdirectory(ggml)
 
-set(INFLECT_SOURCES
+set(TTS_SOURCES
     src/atom_cli.cpp
     src/atom_model.cpp
     src/atom_synthesizer.cpp
@@ -73,7 +73,7 @@ set(INFLECT_SOURCES
     src/v2_frontend.cpp
     src/v2_model.cpp
 )
-add_executable(nanovoice src/main.cpp ${INFLECT_SOURCES})
+add_executable(nanovoice src/main.cpp ${TTS_SOURCES})
 
 target_include_directories(nanovoice PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -83,11 +83,11 @@ target_include_directories(nanovoice PRIVATE
 target_link_libraries(nanovoice PRIVATE ggml)
 
 set_target_properties(nanovoice PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/${INFLECT_TARGET_TRIPLE}"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/${TARGET_TRIPLE}"
 )
 foreach(config DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
     set_target_properties(nanovoice PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY_${config} "${CMAKE_BINARY_DIR}/${INFLECT_TARGET_TRIPLE}"
+        RUNTIME_OUTPUT_DIRECTORY_${config} "${CMAKE_BINARY_DIR}/${TARGET_TRIPLE}"
     )
 endforeach()
 
@@ -109,20 +109,20 @@ if(BUILD_TESTING)
         add_test(NAME atom-tools COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_atom_tools.py --binary $<TARGET_FILE:nanovoice>)
     endif()
-    add_executable(test-sano-pipeline tests/test_sano_pipeline.cpp ${INFLECT_SOURCES})
+    add_executable(test-sano-pipeline tests/test_sano_pipeline.cpp ${TTS_SOURCES})
     target_include_directories(test-sano-pipeline PRIVATE src ggml/include)
-    target_compile_definitions(test-sano-pipeline PRIVATE INFLECT_LOW_MEMORY)
+    target_compile_definitions(test-sano-pipeline PRIVATE LOW_MEMORY_DEVICE)
     target_link_libraries(test-sano-pipeline PRIVATE ggml)
     add_test(NAME sano-pipeline COMMAND test-sano-pipeline)
-    add_executable(test-matrix-row tests/test_matrix_row.cpp ${INFLECT_SOURCES})
+    add_executable(test-matrix-row tests/test_matrix_row.cpp ${TTS_SOURCES})
     target_include_directories(test-matrix-row PRIVATE src ggml/include)
     target_link_libraries(test-matrix-row PRIVATE ggml)
     add_test(NAME matrix-row COMMAND test-matrix-row)
-    add_executable(test-chotu-golden tests/test_chotu_golden.cpp ${INFLECT_SOURCES})
+    add_executable(test-chotu-golden tests/test_chotu_golden.cpp ${TTS_SOURCES})
     target_include_directories(test-chotu-golden PRIVATE src ggml/include)
     target_link_libraries(test-chotu-golden PRIVATE ggml)
     # Input statistics for tools/quantize_{chotu,atom}.py --stats.
-    add_executable(quant-calibrate tools/quant_calibrate.cpp ${INFLECT_SOURCES})
+    add_executable(quant-calibrate tools/quant_calibrate.cpp ${TTS_SOURCES})
     target_include_directories(quant-calibrate PRIVATE src ggml/include)
     target_link_libraries(quant-calibrate PRIVATE ggml)
     if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/golden/chotu-v0.3 AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/models/chotu-v0.3-f32.gguf)

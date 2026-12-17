@@ -1,11 +1,11 @@
 diff --git a/src/ggml-cpu/ggml-cpu-impl.h b/src/ggml-cpu/ggml-cpu-impl.h
-index 5d1ca5ff..20347f5a 100644
+index 5d1ca5ff..9ba360f4 100644
 --- a/src/ggml-cpu/ggml-cpu-impl.h
 +++ b/src/ggml-cpu/ggml-cpu-impl.h
 @@ -1,4 +1,6 @@
  #pragma once
-+#ifndef INFLECT_GGML_CPU_IMPL_H
-+#define INFLECT_GGML_CPU_IMPL_H
++#ifndef GGML_CPU_IMPL_H
++#define GGML_CPU_IMPL_H
  
  // GGML CPU internal header
  
@@ -14,16 +14,16 @@ index 5d1ca5ff..20347f5a 100644
  }
  #endif
 +
-+#endif // INFLECT_GGML_CPU_IMPL_H
++#endif // GGML_CPU_IMPL_H
 diff --git a/src/ggml-cpu/ggml-cpu.c b/src/ggml-cpu/ggml-cpu.c
-index 491316f7..88adcc97 100644
+index 491316f7..1fd10361 100644
 --- a/src/ggml-cpu/ggml-cpu.c
 +++ b/src/ggml-cpu/ggml-cpu.c
 @@ -76,11 +76,13 @@
  #define UNUSED GGML_UNUSED
  #define SWAP(x, y, T) do { T SWAP = x; (x) = y; (y) = SWAP; } while (0)
  
-+#ifndef INFLECT_LOW_MEMORY
++#ifndef LOW_MEMORY_DEVICE
  // precomputed f32 table for f16 (256 KB) (simd-mappings.h)
  float ggml_table_f32_f16[1 << 16];
  
@@ -52,7 +52,7 @@ index 491316f7..88adcc97 100644
  
      if (is_first_call) {
          // initialize GELU, Quick GELU, SILU and EXP F32 tables
-+#ifndef INFLECT_LOW_MEMORY
++#ifndef LOW_MEMORY_DEVICE
          {
              const uint64_t t_start = ggml_time_us(); UNUSED(t_start);
  
@@ -97,7 +97,7 @@ index 491316f7..88adcc97 100644
  #if defined(__ARM_ARCH)
          ggml_init_arm_arch_features();
 diff --git a/src/ggml-cpu/ggml-cpu.cpp b/src/ggml-cpu/ggml-cpu.cpp
-index 74631c28..2891ee9e 100644
+index 74631c28..08d64eca 100644
 --- a/src/ggml-cpu/ggml-cpu.cpp
 +++ b/src/ggml-cpu/ggml-cpu.cpp
 @@ -7,6 +7,8 @@
@@ -113,7 +113,7 @@ index 74631c28..2891ee9e 100644
      struct ggml_backend_cpu_context * cpu_ctx = (struct ggml_backend_cpu_context *)backend->context;
  
      struct ggml_cplan cplan = ggml_graph_plan(cgraph, cpu_ctx->n_threads, cpu_ctx->threadpool);
-+    if (const char * env = std::getenv("INFLECT_MEM_TRACE"); env && env[0] == '1') {
++    if (const char * env = std::getenv("MEM_TRACE"); env && env[0] == '1') {
 +        std::fprintf(stderr, "[mem] cpu graph work_size=%zu bytes (%.2f MB)\n",
 +                     cplan.work_size, cplan.work_size / (1024.0 * 1024.0));
 +    }
@@ -126,7 +126,7 @@ index 74631c28..2891ee9e 100644
  
 -    return ggml_graph_compute(cgraph, &cplan);
 +    enum ggml_status status = ggml_graph_compute(cgraph, &cplan);
-+#if defined(INFLECT_LOW_MEMORY)
++#if defined(LOW_MEMORY_DEVICE)
 +    delete[] cpu_ctx->work_data;
 +    cpu_ctx->work_data = nullptr;
 +    cpu_ctx->work_size = 0;
@@ -174,14 +174,14 @@ index 42ec809c..d4e3a489 100644
  }
  
 diff --git a/src/ggml-cpu/simd-mappings.h b/src/ggml-cpu/simd-mappings.h
-index fca5119e..8da6de86 100644
+index fca5119e..d9e6eba6 100644
 --- a/src/ggml-cpu/simd-mappings.h
 +++ b/src/ggml-cpu/simd-mappings.h
 @@ -112,6 +112,7 @@ extern "C" {
      #define GGML_CPU_FP32_TO_FP16(x) GGML_CPU_COMPUTE_FP32_TO_FP16(x)
  #endif
  
-+#ifndef INFLECT_LOW_MEMORY
++#ifndef LOW_MEMORY_DEVICE
  // precomputed f32 table for f16 (256 KB)
  // defined in ggml-cpu.c, initialized in ggml_cpu_init()
  extern float ggml_table_f32_f16[1 << 16];
@@ -197,7 +197,7 @@ index fca5119e..8da6de86 100644
  
  // Use lookup table for E8M0 on x86 (faster than bit manipulation)
 -#if defined(__AVX__) || defined(__AVX2__) || defined(__AVX512F__)
-+#if !defined(INFLECT_LOW_MEMORY) && (defined(__AVX__) || defined(__AVX2__) || defined(__AVX512F__))
++#if !defined(LOW_MEMORY_DEVICE) && (defined(__AVX__) || defined(__AVX2__) || defined(__AVX512F__))
  #define GGML_CPU_E8M0_TO_FP32_HALF(x) ggml_table_f32_e8m0_half[(uint8_t)(x)]
  #else
  #define GGML_CPU_E8M0_TO_FP32_HALF(x) GGML_E8M0_TO_FP32_HALF(x)
@@ -205,7 +205,7 @@ index fca5119e..8da6de86 100644
  // This is also true for POWER9.
  #if !defined(GGML_CPU_FP16_TO_FP32)
  inline static float ggml_lookup_fp16_to_fp32(ggml_fp16_t f) {
-+#ifdef INFLECT_LOW_MEMORY
++#ifdef LOW_MEMORY_DEVICE
 +    return GGML_COMPUTE_FP16_TO_FP32(f);
 +#else
      uint16_t s;
@@ -216,14 +216,14 @@ index fca5119e..8da6de86 100644
  
  #define GGML_CPU_FP16_TO_FP32(x) ggml_lookup_fp16_to_fp32(x)
 diff --git a/src/ggml-cpu/vec.cpp b/src/ggml-cpu/vec.cpp
-index ff2b636d..22fe2dd5 100644
+index ff2b636d..4fc7e15f 100644
 --- a/src/ggml-cpu/vec.cpp
 +++ b/src/ggml-cpu/vec.cpp
 @@ -2,11 +2,13 @@
  
  #include <cassert>
  
-+#ifndef INFLECT_LOW_MEMORY
++#ifndef LOW_MEMORY_DEVICE
  // precomputed gelu table for f16 (128 KB)
  ggml_fp16_t ggml_table_gelu_f16[1 << 16];
  
@@ -234,14 +234,14 @@ index ff2b636d..22fe2dd5 100644
  void ggml_vec_dot_f32(int n, float * GGML_RESTRICT s, size_t bs, const float * GGML_RESTRICT x, size_t bx, const float * GGML_RESTRICT y, size_t by, int nrc) {
     assert(nrc == 1);
 diff --git a/src/ggml-cpu/vec.h b/src/ggml-cpu/vec.h
-index 5de9cb5b..e037adb1 100644
+index 5de9cb5b..86797259 100644
 --- a/src/ggml-cpu/vec.h
 +++ b/src/ggml-cpu/vec.h
 @@ -58,11 +58,13 @@ extern "C" {
  // global data
  //
  
-+#ifndef INFLECT_LOW_MEMORY
++#ifndef LOW_MEMORY_DEVICE
  // precomputed gelu table for f16 (128 KB)
  extern ggml_fp16_t ggml_table_gelu_f16[1 << 16];
  
@@ -255,7 +255,7 @@ index 5de9cb5b..e037adb1 100644
  }
  
  inline static void ggml_vec_gelu_f16(const int n, ggml_fp16_t * y, const ggml_fp16_t * x) {
-+#ifdef INFLECT_LOW_MEMORY
++#ifdef LOW_MEMORY_DEVICE
 +    for (int i = 0; i < n; ++i) {
 +        y[i] = GGML_CPU_FP32_TO_FP16(ggml_gelu_f32(GGML_CPU_FP16_TO_FP32(x[i])));
 +    }
@@ -272,7 +272,7 @@ index 5de9cb5b..e037adb1 100644
  
  #ifdef GGML_GELU_FP16
  inline static void ggml_vec_gelu_f32(const int n, float * y, const float * x) {
-+#ifdef INFLECT_LOW_MEMORY
++#ifdef LOW_MEMORY_DEVICE
 +    for (int i = 0; i < n; ++i) {
 +        y[i] = ggml_gelu_f32(x[i]);
 +    }
@@ -292,7 +292,7 @@ index 5de9cb5b..e037adb1 100644
  }
  
  inline static void ggml_vec_gelu_quick_f16(const int n, ggml_fp16_t * y, const ggml_fp16_t * x) {
-+#ifdef INFLECT_LOW_MEMORY
++#ifdef LOW_MEMORY_DEVICE
 +    for (int i = 0; i < n; ++i) {
 +        y[i] = GGML_CPU_FP32_TO_FP16(ggml_gelu_quick_f32(GGML_CPU_FP16_TO_FP32(x[i])));
 +    }
@@ -306,7 +306,7 @@ index 5de9cb5b..e037adb1 100644
  
  #ifdef GGML_GELU_QUICK_FP16
  inline static void ggml_vec_gelu_quick_f32(const int n, float * y, const float * x) {
-+#ifdef INFLECT_LOW_MEMORY
++#ifdef LOW_MEMORY_DEVICE
 +    for (int i = 0; i < n; ++i) {
 +        y[i] = ggml_gelu_quick_f32(x[i]);
 +    }
@@ -325,7 +325,7 @@ index 5de9cb5b..e037adb1 100644
  
  #ifdef GGML_GELU_FP16
  inline static void ggml_vec_geglu_f32(const int n, float * y, const float * x, const float * g) {
-+#ifdef INFLECT_LOW_MEMORY
++#ifdef LOW_MEMORY_DEVICE
 +    for (int i = 0; i < n; ++i) {
 +        y[i] = ggml_gelu_f32(x[i]) * g[i];
 +    }
@@ -345,7 +345,7 @@ index 5de9cb5b..e037adb1 100644
  #endif
  
  inline static void ggml_vec_geglu_f16(const int n, ggml_fp16_t * y, const ggml_fp16_t * x, const ggml_fp16_t * g) {
-+#ifdef INFLECT_LOW_MEMORY
++#ifdef LOW_MEMORY_DEVICE
 +    for (int i = 0; i < n; ++i) {
 +        const float xi = GGML_CPU_FP16_TO_FP32(x[i]);
 +        const float gi = GGML_CPU_FP16_TO_FP32(g[i]);
@@ -365,7 +365,7 @@ index 5de9cb5b..e037adb1 100644
  
  #ifdef GGML_GELU_QUICK_FP16
  inline static void ggml_vec_geglu_quick_f32(const int n, float * y, const float * x, const float * g) {
-+#ifdef INFLECT_LOW_MEMORY
++#ifdef LOW_MEMORY_DEVICE
 +    for (int i = 0; i < n; ++i) {
 +        y[i] = ggml_gelu_quick_f32(x[i]) * g[i];
 +    }
@@ -384,7 +384,7 @@ index 5de9cb5b..e037adb1 100644
  #endif
  
  inline static void ggml_vec_geglu_quick_f16(const int n, ggml_fp16_t * y, const ggml_fp16_t * x, const ggml_fp16_t * g) {
-+#ifdef INFLECT_LOW_MEMORY
++#ifdef LOW_MEMORY_DEVICE
 +    for (int i = 0; i < n; ++i) {
 +        const float xi = GGML_CPU_FP16_TO_FP32(x[i]);
 +        const float gi = GGML_CPU_FP16_TO_FP32(g[i]);
@@ -401,13 +401,13 @@ index 5de9cb5b..e037adb1 100644
  
  inline static void ggml_vec_sum_f32(const int n, float * s, const float * x) {
 diff --git a/src/ggml-impl.h b/src/ggml-impl.h
-index 62b76abb..80bf0592 100644
+index 62b76abb..860054c2 100644
 --- a/src/ggml-impl.h
 +++ b/src/ggml-impl.h
 @@ -1,4 +1,6 @@
  #pragma once
-+#ifndef INFLECT_GGML_IMPL_H
-+#define INFLECT_GGML_IMPL_H
++#ifndef GGML_IMPL_H
++#define GGML_IMPL_H
  
  // GGML internal header
  
@@ -416,4 +416,4 @@ index 62b76abb..80bf0592 100644
  GGML_API void gguf_write_to_buf(const struct gguf_context * ctx, std::vector<int8_t> & buf, bool only_meta);
  #endif // __cplusplus
 +
-+#endif // INFLECT_GGML_IMPL_H
++#endif // GGML_IMPL_H

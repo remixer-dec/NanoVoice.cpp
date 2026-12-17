@@ -43,8 +43,8 @@ COMMON_FLAGS=(
   -I"${ROOT_DIR}/ggml/src/ggml-cpu"
 )
 
-if [[ "${INFLECT_LOW_MEMORY:-0}" == "1" ]]; then
-  COMMON_FLAGS+=(-DINFLECT_LOW_MEMORY)
+if [[ "${LOW_MEMORY_DEVICE:-0}" == "1" ]]; then
+  COMMON_FLAGS+=(-DLOW_MEMORY_DEVICE)
 fi
 if [[ "${INFLECT_PROFILE_ACOUSTIC_OPS:-0}" == "1" ]]; then
   COMMON_FLAGS+=(-DINFLECT_PROFILE_ACOUSTIC_OPS=1)

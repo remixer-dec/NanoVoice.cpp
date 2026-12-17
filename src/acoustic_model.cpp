@@ -13,9 +13,9 @@
 
 #if __has_include(<esp_dsp.h>)
 #include <esp_dsp.h>
-#define INFLECT_HAS_ESP_DSP 1
+#define HAS_ESP_DSP 1
 #else
-#define INFLECT_HAS_ESP_DSP 0
+#define HAS_ESP_DSP 0
 #endif
 
 #ifndef INFLECT_USE_ESP_DSP_CONTIG
@@ -65,7 +65,7 @@ struct FloatScratch {
     const float& operator[](size_t i) const { return ptr[i]; }
 };
 
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
 constexpr int kAcousticQ4BlockElements = 32;
 
 struct AcousticPackedQ4Block {
@@ -242,7 +242,7 @@ static const char* acoustic_dense_profile_label(
     return "dense.other";
 }
 
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
 struct AcousticPackedProfile {
     const char* label;
     std::atomic<uint64_t> total_cycles{0};
@@ -464,7 +464,7 @@ static void acoustic_profile_log(
                 outputs > 0 ? (unsigned long long)((elapsed_ms * 1000ULL) / outputs) : 0ULL,
                 macs > 0 ? (unsigned long long)((elapsed_ms * 1000000ULL) / macs) : 0ULL);
     }
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
     for (const auto& profile : g_acoustic_packed_profiles) {
         if (profile.input_rows.load() == 0 &&
             profile.output_rows.load() == 0) {
@@ -534,7 +534,7 @@ static void acoustic_profile_log(
 #define acoustic_profile_add(...) ((void)0)
 #define acoustic_profile_log(...) ((void)0)
 #define acoustic_phase_profile_add(...) ((void)0)
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
 #define acoustic_packed_profile_add(...) ((void)0)
 #endif
 #endif
@@ -550,7 +550,7 @@ static void print_tensor_shape(const char* label, const ggml_tensor* t) {
 }
 
 static bool debug_dump_enabled() {
-    const char* dir = std::getenv("INFLECT_DUMP_DIR");
+    const char* dir = std::getenv("TTS_DUMP_DIR");
     return dir && dir[0];
 }
 
@@ -645,7 +645,7 @@ static void tensor_rows_to_f32(const ggml_tensor* t, FloatScratch& out) {
     }
 }
 
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
 class AcousticQ4BatchDot {
 public:
     bool init(int64_t elements, int rows) {
@@ -1102,7 +1102,7 @@ static bool acoustic_q4_linear_batch(
 
 static float dot_f32(const float* a, const float* b, int n) {
     float out = 0.0f;
-#if INFLECT_HAS_ESP_DSP && INFLECT_USE_ESP_DSP_CONTIG
+#if HAS_ESP_DSP && INFLECT_USE_ESP_DSP_CONTIG
     if (dsps_dotprod_f32(a, b, &out, n) == ESP_OK) {
         return out;
     }
@@ -1123,14 +1123,14 @@ static float dot_f32_strided(const float* a, int step_a, const float* b, int ste
     if (n <= 0) {
         return 0.0f;
     }
-#if INFLECT_HAS_ESP_DSP && INFLECT_USE_ESP_DSP_CONTIG
+#if HAS_ESP_DSP && INFLECT_USE_ESP_DSP_CONTIG
     if (step_a == 1 && step_b == 1) {
         if (dsps_dotprod_f32(a, b, &out, n) == ESP_OK) {
             return out;
         }
     }
 #endif
-#if INFLECT_HAS_ESP_DSP && INFLECT_USE_ESP_DSP_STRIDED
+#if HAS_ESP_DSP && INFLECT_USE_ESP_DSP_STRIDED
     if (step_a > 0 && step_b > 0) {
         out = 0.0f;
         if (dsps_dotprode_f32(a, b, &out, n, step_a, step_b) == ESP_OK) {
@@ -1246,7 +1246,7 @@ static void quant_conv1d_op(
     const int64_t batch = dst->ne[2];
     const int64_t in_ch = x->ne[1];
 
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
     if (weight->type == GGML_TYPE_Q4_0) {
         const int64_t flat =
             p->kernel_size * in_ch;
@@ -1399,7 +1399,7 @@ static void quant_conv1d_op(
 }
 
 #if 0
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
 static void quant_postnet_conv1d_op(
     ggml_tensor* dst,
     int ith,
@@ -1844,7 +1844,7 @@ static ggml_tensor* linear(ggml_context* ctx, ggml_tensor* x,
     return x;
 }
 
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
 static void quant_linear_op(
     ggml_tensor* dst,
     int ith,
@@ -2193,7 +2193,7 @@ ggml_tensor* AcousticModel::layer_norm(ggml_context* ctx, ggml_tensor* x,
 
 ggml_tensor* AcousticModel::linear(ggml_context* ctx, ggml_tensor* x,
                                    ggml_tensor* w, ggml_tensor* b) {
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
     if (ggml_tensor* packed = quantized_linear(
             ctx, x, w, b, quant_linear_ops_)) {
         return packed;
@@ -2268,7 +2268,7 @@ static void gru_op(
         FloatScratch input_projection;
         FloatScratch recurrent_projection;
         FloatScratch recurrent_bias;
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
         AcousticQ4BatchDot recurrent_dot;
 #if INFLECT_PROFILE_ACOUSTIC_OPS
         uint64_t recurrent_packed_total_cycles = 0;
@@ -2278,7 +2278,7 @@ static void gru_op(
 #endif
         bool packed_input_projection = false;
         bool packed_recurrent_projection = false;
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
 #if INFLECT_PROFILE_ACOUSTIC_OPS
         const uint32_t input_projection_started =
             runtime_now_cycles();
@@ -2389,7 +2389,7 @@ static void gru_op(
         for (int step = 0; step < T; step++) {
             const int t = reverse ? (T - 1 - step) : step;
             const float* x_t = reinterpret_cast<const float*>(x_data + t * x->nb[1]);
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
             if (packed_recurrent_projection) {
 #if INFLECT_PROFILE_ACOUSTIC_OPS
                 const uint32_t recurrent_projection_started =
@@ -2551,7 +2551,7 @@ static void gru_op(
                 state_write_started);
 #endif
         }
-#if defined(INFLECT_LOW_MEMORY) && \
+#if defined(LOW_MEMORY_DEVICE) && \
         INFLECT_PROFILE_ACOUSTIC_OPS
         if (packed_recurrent_projection) {
             AcousticPackedPhaseTimes completed =
@@ -3013,7 +3013,7 @@ RegulatedFeatures AcousticModel::length_regulate(
             static_cast<uint64_t>(out_dim);
         const uint64_t macs =
             outputs * static_cast<uint64_t>(in_dim);
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
         constexpr uint64_t kMinimumPackedBridgeMacs = 32768;
         if (weight->type == GGML_TYPE_Q4_0 &&
             macs >= kMinimumPackedBridgeMacs &&
@@ -3331,7 +3331,7 @@ std::vector<float> AcousticModel::run_decoder(
 
     // Set input
     ggml_backend_tensor_set(features_t, features.features.data(), 0, features.features.size() * sizeof(float));
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
     mem_release_to_os();
 #endif
     mem_trace_rss("decoder input copied");
@@ -3367,12 +3367,12 @@ std::vector<float> AcousticModel::run_decoder(
     mem_trace_rss("decoder mel copied");
 
     ggml_gallocr_free(allocr);
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
     mem_release_to_os();
 #endif
     mem_trace_rss("decoder allocator freed");
     ggml_free(gctx);
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
     mem_release_to_os();
 #endif
     mem_trace_rss("decoder context freed");

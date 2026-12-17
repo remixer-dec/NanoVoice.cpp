@@ -107,7 +107,7 @@ struct DecoderGeometry {
     }
 };
 
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
 size_t decoder_activation_budget(int frames) {
     const RuntimeConfig& runtime = runtime_config();
     const size_t configured = runtime.sano_decoder_activation_bytes
@@ -568,7 +568,7 @@ std::vector<float> SanoPiperDecoder::decode(
     }
 
     SanoBuffer audio;
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
     const DecoderGeometry geometry(config_);
     const size_t activation_budget = decoder_activation_budget(frames);
     if (tiled && activation_budget == 0) {
@@ -694,7 +694,7 @@ SanoBuffer SanoPiperDecoder::decode_window(
             cache_radii[cache_slots++] = accumulated_radius;
         }
         bool reuse_enabled = false;
-#if defined(INFLECT_LOW_MEMORY) && INFLECT_SANO_CHUNK_REUSE
+#if defined(LOW_MEMORY_DEVICE) && INFLECT_SANO_CHUNK_REUSE
         reuse_enabled = tiled && current_frames > cores[stage] + halo &&
             runtime_has_s8_dot_blocks_32();
 #endif

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compare saved immutable v2 goldens with native C++ debug dumps.
 
-No PyTorch, ONNX, or eSpeak dependency is used. Set INFLECT_DUMP_DIR for a
+No PyTorch, ONNX, or eSpeak dependency is used. Set TTS_DUMP_DIR for a
 native run; that directory's v2_manifest.tsv is the candidate contract.
 """
 

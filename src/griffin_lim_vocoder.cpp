@@ -24,7 +24,7 @@ struct FloatStats {
 static uint32_t now_ms() { return runtime_now_ms(); }
 
 static bool cooperate_or_cancel() {
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
     runtime_cooperate();
 #endif
     return runtime_cancelled();

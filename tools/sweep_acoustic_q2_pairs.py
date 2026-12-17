@@ -168,7 +168,7 @@ def worker_env(tts_threads=None):
         "NUMEXPR_NUM_THREADS": "1",
     }
     if tts_threads and tts_threads > 0:
-        env["INFLECT_THREADS"] = str(tts_threads)
+        env["TTS_THREADS"] = str(tts_threads)
     return env
 
 

@@ -17,7 +17,7 @@ namespace inflect {
 namespace {
 
 std::string debug_directory() {
-    const char* value = std::getenv("INFLECT_DUMP_DIR");
+    const char* value = std::getenv("TTS_DUMP_DIR");
     return value && value[0] ? value : "";
 }
 
@@ -538,7 +538,7 @@ bool V2Model::load_decoder(ModelLoader& loader) {
         !validate_tensor("dec.conv_post.weight")) {
         return false;
     }
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
     if (!prepare_staged_decoder()) {
         return false;
     }
@@ -555,7 +555,7 @@ bool V2Model::load_decoder(ModelLoader& loader) {
     return decoder_->load(loader);
 }
 
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
 bool V2Model::prepare_staged_decoder() {
     if (sample_rate_ <= 0 || latent_channels_ <= 0 ||
         upsample_initial_channels_ <= 0) {
@@ -856,7 +856,7 @@ void V2Model::decode_streaming(
         backend, std::move(callback));
 }
 
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
 bool V2Model::decode_staged(
     const std::string& model_path,
     const std::vector<float>& latent,

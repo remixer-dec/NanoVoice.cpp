@@ -100,7 +100,7 @@ SanoBuffer sano_run_tiled(const float* input, int frames, int in_channels,
     int chunks = 0;
     uint32_t last_report = started;
     for (int start = output_begin / rate; start < limit;) {
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
         runtime_cooperate();
 #endif
         if (runtime_cancelled()) return {};

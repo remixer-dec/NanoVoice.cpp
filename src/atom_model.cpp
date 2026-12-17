@@ -21,9 +21,9 @@
 
 #if __has_include(<esp_dsp.h>)
 #include <esp_dsp.h>
-#define INFLECT_HAS_ESP_DSP 1
+#define HAS_ESP_DSP 1
 #else
-#define INFLECT_HAS_ESP_DSP 0
+#define HAS_ESP_DSP 0
 #endif
 // Arduino builds sketches at -Os; these inner loops dominate Atom's device
 // time, so compile them for speed there. Host builds keep their own flags.
@@ -145,7 +145,7 @@ void decode_layer(const AtomModel& m,Values& x,Values& scratch,int layer) {
         m.matrix_into(ffn+".net.2.weight",hidden.data(),count,128,64,output.data());
         for(size_t i=0;i<count*64;++i) x[start*64+i]+=output[i]+b2[i%64];
         if(runtime_cancelled()) throw std::runtime_error("Atom cancelled");
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
         runtime_cooperate();
 #endif
     }
@@ -269,7 +269,7 @@ Values regulate(const Values& x, int width, const std::vector<int32_t>& duration
 
 template<class T,class A> void dump(const std::string& name, const std::vector<T,A>& v, const char* suffix) {
     if (!atom_dump_enabled()) return;
-    const char* dir = std::getenv("INFLECT_DUMP_DIR");
+    const char* dir = std::getenv("TTS_DUMP_DIR");
     std::string path = std::string(dir) + "/" + name + suffix;
     for (size_t i = 1; i < path.size(); ++i)
         if (path[i] == '/') mkdir(path.substr(0,i).c_str(), 0755);
@@ -315,7 +315,7 @@ void atom_deallocate(void* pointer) {
 AtomMemoryStats atom_memory_stats() { return {atom_current_bytes.load(),atom_peak_bytes.load()}; }
 void atom_reset_peak_memory() { atom_peak_bytes.store(atom_current_bytes.load()); }
 bool atom_dump_enabled() {
-    const char* dir = std::getenv("INFLECT_DUMP_DIR");
+    const char* dir = std::getenv("TTS_DUMP_DIR");
     return dir && *dir;
 }
 void atom_dump(const std::string& n, const std::vector<float>& v) { dump(n,v,".f32"); }
@@ -454,7 +454,7 @@ void atom_matrix_row(const AtomMatrix& w, int o, float* __restrict dst, float* s
 // esp-dsp's S3 matrix product: 16 multiply-adds per 21 instructions, for
 // 16-byte aligned arrays and m, n, k multiples of 4.
 void atom_multiply(const float* a, const float* b, float* c, int m, int n, int k) {
-#if INFLECT_HAS_ESP_DSP
+#if HAS_ESP_DSP
     if (dspm_mult_f32(a, b, c, m, n, k) == ESP_OK) return;
 #endif
     // Host: rows of b in turn, so the compiler vectorizes across outputs.
@@ -473,7 +473,7 @@ namespace {
 
 float dot(const float* x, const float* w, int n) {
     float v = 0;
-#if INFLECT_HAS_ESP_DSP
+#if HAS_ESP_DSP
     // esp-dsp's assembly dot product (4 multiply-adds per 6 instructions
     // when 16-byte aligned with n a multiple of 4): on device it cut Atom's
     // decoder FFNs by ~35% and long-text RTF from 1.07 to 0.98.
@@ -640,7 +640,7 @@ void AtomModel::matrix_into(const std::string& name,const float* x,size_t rows,i
     std::memcpy(input.data,x,rows*in*sizeof(float));
     auto* qi=static_cast<int8_t*>(values.data);
     auto* si=static_cast<float*>(scales.data);
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
     runtime_quantize_f32_to_q8_blocks_32(static_cast<const float*>(input.data),qi,si,rows*blocks,true,nullptr,nullptr,nullptr);
 #else
     quantize_blocks(static_cast<const float*>(input.data),qi,si,rows*blocks);
@@ -652,7 +652,7 @@ void AtomModel::matrix_into(const std::string& name,const float* x,size_t rows,i
         alignas(16) float weight_scales[20]; // at most two 320-input rows
         const int count=std::min(2,out-o);
         std::copy_n(sw+o*blocks,count*blocks,weight_scales);
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
         auto pair=runtime_config().dot_s8_scaled_pair_blocks_32;
         if(count==2 && pair) pair(qw+o*in,weight_scales,qi,si,r,blocks,rows,stride,true,nullptr,nullptr);
         else for(int k=0;k<count;++k)

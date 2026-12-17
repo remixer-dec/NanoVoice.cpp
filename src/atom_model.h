@@ -113,8 +113,8 @@ private:
 using AtomProbe = void (*)(const char* name, const float* x, size_t count, void* user);
 void atom_set_probe(AtomProbe probe, void* user);
 
-// Optional raw dumps selected by INFLECT_DUMP_DIR; little-endian f32/f64/i32.
-// Dumps are written only when INFLECT_DUMP_DIR is set.
+// Optional raw dumps selected by TTS_DUMP_DIR; little-endian f32/f64/i32.
+// Dumps are written only when TTS_DUMP_DIR is set.
 bool atom_dump_enabled();
 void atom_dump(const std::string& name, const std::vector<float>& values);
 void atom_dump(const std::string& name, const AtomFloats& values);

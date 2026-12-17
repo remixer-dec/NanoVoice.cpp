@@ -39,7 +39,7 @@ bool ChotuSynthesizer::synthesize_ids(const std::vector<int32_t>& ids, int voice
             model_.step(chunk, static_cast<int>(commit), model_.voice(voice), state_, audio);
             if (!audio.empty()) callback(audio.data(), audio.size());
             pos += commit;
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
             runtime_cooperate();
 #endif
         }

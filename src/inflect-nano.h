@@ -24,7 +24,7 @@ enum class ScratchMemoryKind {
     InternalRequired,
 };
 
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
 using QuantizeF32ToQ8Blocks32Fn = void (*)(
     const float* source,
     int8_t* destination,
@@ -73,7 +73,7 @@ struct RuntimeConfig {
     size_t sano_decoder_workspace_bytes = 2 * 1024 * 1024;
     bool (*cancelled)(void* user) = nullptr;
     void* cancellation_user = nullptr;
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
     void (*cooperate)() = nullptr;
     void (*dot_s8_blocks_32)(
         const int8_t* weights,
@@ -140,7 +140,7 @@ struct ScratchBuffer {
     ScratchBuffer& operator=(const ScratchBuffer&) = delete;
 };
 bool runtime_cancelled();
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
 void runtime_cooperate();
 void runtime_dot_s8_blocks_32(
     const int8_t* weights,

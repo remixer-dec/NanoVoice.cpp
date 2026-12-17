@@ -63,14 +63,14 @@ With the fallback script:
 
 ### Low-memory build
 
-For edge devices, compile with `INFLECT_LOW_MEMORY`. This enables flash/file-backed CMU lookup, defers vocoder loading until after acoustic inference, releases acoustic memory before vocoding, and uses smaller vocoder chunks. Low-memory build currently stays under 9MB of RAM during inference on Linux; ESP32-S3 figures are in the table above. Use `INFLECT_MEM_TRACE=1` env. variable to trace memory usage.
+For edge devices, compile with `LOW_MEMORY_DEVICE`. This enables flash/file-backed CMU lookup, defers vocoder loading until after acoustic inference, releases acoustic memory before vocoding, and uses smaller vocoder chunks. Low-memory build currently stays under 9MB of RAM during inference on Linux; ESP32-S3 figures are in the table above. Use `MEM_TRACE=1` env. variable to trace memory usage.
 
 ```bash
-cmake -S . -B build-lowmem -DINFLECT_LOW_MEMORY=ON
+cmake -S . -B build-lowmem -DLOW_MEMORY_DEVICE=ON
 cmake --build build-lowmem -j
 
 # or
-INFLECT_LOW_MEMORY=1 BUILD_DIR=build/lowmem ./tools/build.sh
+LOW_MEMORY_DEVICE=1 BUILD_DIR=build/lowmem ./tools/build.sh
 ```
 
 ## GGML patches

@@ -21,7 +21,7 @@
 namespace inflect {
 
 inline bool mem_trace_enabled() {
-    const char* env = std::getenv("INFLECT_MEM_TRACE");
+    const char* env = std::getenv("MEM_TRACE");
     return env && std::strcmp(env, "1") == 0;
 }
 

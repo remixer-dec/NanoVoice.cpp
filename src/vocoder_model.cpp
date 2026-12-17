@@ -21,9 +21,9 @@
 
 #if __has_include(<esp_dsp.h>)
 #include <esp_dsp.h>
-#define INFLECT_HAS_ESP_DSP 1
+#define HAS_ESP_DSP 1
 #else
-#define INFLECT_HAS_ESP_DSP 0
+#define HAS_ESP_DSP 0
 #endif
 
 #ifndef INFLECT_USE_ESP_DSP_CONTIG
@@ -52,7 +52,7 @@ struct VocoderFloatScratch {
         runtime_free_scratch(ptr);
     }
 
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
     bool try_resize(size_t n) {
         if (n <= cap) {
             return true;
@@ -72,7 +72,7 @@ struct VocoderFloatScratch {
 #endif
 
     void resize(size_t n) {
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
         if (!try_resize(n)) {
             fprintf(stderr, "[VocoderModel] scratch allocation failed floats=%zu\n", n);
             std::abort();
@@ -123,7 +123,7 @@ struct VocoderInternalFloatScratch {
     float* data() { return ptr; }
 };
 
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
 constexpr int kQ4BlockElements = 32;
 
 struct PackedQ4Block {
@@ -501,7 +501,7 @@ static void vocode_profile_log(uint32_t graph_compute_ms) {
                         : 0));
         }
     }
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
     fprintf(stderr,
             "[VocoderPackedProfile] tile=%d detail=%d input_gather_cycles=%llu "
             "reused_input_blocks=%llu "
@@ -566,14 +566,14 @@ static float dot_f32_strided(const float* a, int step_a, const float* b, int ste
     if (n <= 0) {
         return 0.0f;
     }
-#if INFLECT_HAS_ESP_DSP && INFLECT_USE_ESP_DSP_CONTIG
+#if HAS_ESP_DSP && INFLECT_USE_ESP_DSP_CONTIG
     if (step_a == 1 && step_b == 1) {
         if (dsps_dotprod_f32(a, b, &out, n) == ESP_OK) {
             return out;
         }
     }
 #endif
-#if INFLECT_HAS_ESP_DSP && INFLECT_USE_ESP_DSP_STRIDED
+#if HAS_ESP_DSP && INFLECT_USE_ESP_DSP_STRIDED
     if (step_a > 0 && step_b > 0) {
         out = 0.0f;
         if (dsps_dotprode_f32(a, b, &out, n, step_a, step_b) == ESP_OK) {
@@ -749,7 +749,7 @@ static void conv_epilogue_range(ggml_tensor* dst, const VocoderConvEpilogue& p,
                 auto* values = reinterpret_cast<float*>(static_cast<char*>(dst->data) +
                     b * dst->nb[2] + c * dst->nb[1] + t * dst->nb[0]);
                 conv_epilogue_strip(values, count, t, c, b, p);
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
                 runtime_cooperate();
 #endif
             }
@@ -788,7 +788,7 @@ static void conv_epilogue_op(ggml_tensor* dst, int ith, int nth, void* userdata)
                 values[i] = *reinterpret_cast<const float*>(source);
         }
         conv_epilogue_strip(values, count, t, c, b, p);
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
         runtime_cooperate();
 #endif
     }
@@ -809,7 +809,7 @@ static ggml_tensor* conv_epilogue_graph(ggml_context* ctx, ggml_tensor* input,
     return result;
 }
 
-#if !defined(INFLECT_LOW_MEMORY)
+#if !defined(LOW_MEMORY_DEVICE)
 // The CPU matmul accepts its native dot-input type directly. Build the same
 // channel-major convolution rows as im2col, preserving every 32-value block
 // and padded element, without retaining an intermediate F32 matrix. Scratch
@@ -919,7 +919,7 @@ static ggml_tensor* quantized_matrix_conv1d(
 }
 #endif
 
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
 struct Q4Q8TileDot {
     int32_t elements = 0;
     int32_t blocks = 0;
@@ -2270,7 +2270,7 @@ static bool quant_conv1d_resblock_im2col_op(
     const int64_t batch = dst->ne[2];
     const int64_t in_ch = x->ne[1];
     const int64_t flat = (int64_t)p->kernel_size * in_ch;
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
     const int64_t out_start = (out_ch * ith) / nth;
     const int64_t out_end = (out_ch * (ith + 1)) / nth;
 #else
@@ -2284,7 +2284,7 @@ static bool quant_conv1d_resblock_im2col_op(
     const size_t weight_count =
         static_cast<size_t>(weight->ne[0]) *
         static_cast<size_t>(out_end - out_start);
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
     if (!weight_rows.try_resize(weight_count)) {
         return false;
     }
@@ -2312,7 +2312,7 @@ static bool quant_conv1d_resblock_im2col_op(
 
     const char* x_data = static_cast<const char*>(x->data);
     char* dst_data = static_cast<char*>(dst->data);
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
     const int64_t t_start = 0;
     const int64_t t_end = T;
 #else
@@ -2348,7 +2348,7 @@ static bool quant_conv1d_resblock_im2col_op(
                         window, 1, w_row, 1, (int)flat);
                 *reinterpret_cast<float*>(dst_data + t * dst->nb[0] + o * dst->nb[1] + b * dst->nb[2]) = v;
             }
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
             runtime_cooperate();
 #endif
         }
@@ -2386,7 +2386,7 @@ static void quant_conv1d_range_op(
         std::abort();
     }
 
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
     if (quant_conv1d_packed_op(
             dst, ith, nth, p, x, weight, bias, range_first, range_last)) {
         if (weight->type != GGML_TYPE_Q4_0 || !runtime_has_s8_dot_blocks_32())
@@ -2412,7 +2412,7 @@ static void quant_conv1d_range_op(
 
     if (p->input_negative_slope < 0.0f && p->stride == 1 &&
         is_resblock_conv_label(p->profile_label)
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
         // Allocation failures must retain the packed kernel's time ownership.
         // The legacy im2col fallback partitions output channels instead.
         && false
@@ -2421,13 +2421,13 @@ static void quant_conv1d_range_op(
         if (quant_conv1d_resblock_im2col_op(
                 dst, ith, nth, p, x, weight, bias, traits)) {
             conv_epilogue_range(dst, p->epilogue, ith, nth,
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
                                 false
 #else
                                 true
 #endif
             );
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
             const uint64_t out_start =
                 (static_cast<uint64_t>(out_ch) * ith) / nth;
             const uint64_t out_end =
@@ -2500,7 +2500,7 @@ static void quant_conv1d_range_op(
                     }
                 }
                 *reinterpret_cast<float*>(dst_data + t * dst->nb[0] + o * dst->nb[1] + b * dst->nb[2]) = v;
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
                 runtime_cooperate();
 #endif
             }
@@ -2563,7 +2563,7 @@ static ggml_tensor* crop_time_3d(ggml_context* gctx, ggml_tensor* x, int left, i
 }
 
 static std::string debug_dump_dir() {
-    const char* dir = std::getenv("INFLECT_DUMP_DIR");
+    const char* dir = std::getenv("TTS_DUMP_DIR");
     return (dir && dir[0]) ? std::string(dir) : std::string();
 }
 
@@ -2585,7 +2585,7 @@ static std::string debug_path(const std::string& dir, const std::string& name) {
 
 static void mem_trace_top_graph_tensors(const char* label, ggml_cgraph* graph, int limit = 16) {
     if (!mem_trace_enabled()) return;
-    const char* detail = std::getenv("INFLECT_MEM_TRACE_DETAIL");
+    const char* detail = std::getenv("MEM_TRACE_DETAIL");
     if (!detail || detail[0] != '1') return;
 
     struct Entry {
@@ -2687,7 +2687,7 @@ static ggml_tensor* conv1d_vocoder(
         std::abort();
     }
 
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
     (void)apply_optional_biases;
     const int64_t out_t = (x->ne[0] + 2 * padding - dilation * (kernel_size - 1) - 1) / stride + 1;
     op_data.push_back({profile_label, kernel_size, stride, padding, dilation});
@@ -2726,7 +2726,7 @@ static ggml_tensor* conv1d_vocoder(
 #endif
 }
 
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
 // Outputs in one stride phase share the same nonzero weight blocks. Keep
 // those blocks compact instead of allocating a tile of mostly-zero im2col.
 // The channel/stride alignment guarantees distinct original blocks per tap,
@@ -3276,7 +3276,7 @@ static void quant_conv_transpose1d_op(
     const int64_t in_t = x->ne[0];
     const int64_t in_ch = x->ne[1];
 
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
     if (quant_conv_transpose1d_packed_op(
             dst, ith, nth, p, x, weight)) {
         const uint64_t out_start =
@@ -3377,7 +3377,7 @@ static void quant_conv_transpose1d_op(
                         *reinterpret_cast<float*>(output) = values[t];
                     }
                     outputs += count;
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
                     runtime_cooperate();
 #endif
                 }
@@ -3428,7 +3428,7 @@ static ggml_tensor* quant_or_f16_conv_transpose_1d(
                           args, 2, quant_conv_transpose1d_op, GGML_N_TASKS_MAX, &op_data.back());
 }
 
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
 // Sano retains small F16/F32 convolutions between quantized layers. GGML's
 // generic path materializes im2col (and rounds the input to F16). Accumulate
 // a short time strip in the LX7's internal task stack instead: each weight
@@ -3572,7 +3572,7 @@ void Q4WeightCache::clear() {
 void Q4WeightCache::get(const ggml_tensor* weight, const int8_t*& values, const float*& scales) {
     values = nullptr;
     scales = nullptr;
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
     if (!impl_ || weight->type != GGML_TYPE_Q4_0 ||
         !runtime_has_s8_dot_blocks_32()) return;
     for (const auto& entry : impl_->entries) {
@@ -3632,7 +3632,7 @@ ggml_tensor* conv1d(
     const VocoderConvEpilogue& epilogue,
     float input_negative_slope
 ) {
-#if !defined(INFLECT_LOW_MEMORY)
+#if !defined(LOW_MEMORY_DEVICE)
     const auto* traits = ggml_get_type_traits_cpu(weight->type);
     if (ggml_is_quantized(weight->type) && input->type == GGML_TYPE_F32 &&
         traits && traits->vec_dot && traits->vec_dot_type == GGML_TYPE_Q8_0 &&
@@ -3646,7 +3646,7 @@ ggml_tensor* conv1d(
 #endif
     // MCU quantized paths apply LeakyReLU while staging/packing input.
     // Native floating paths retain their existing activation and rounding.
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
     const bool fuse_input = ggml_is_quantized(weight->type);
 #else
     const bool fuse_input = false;
@@ -3655,7 +3655,7 @@ ggml_tensor* conv1d(
         input = ggml_leaky_relu(ctx, input, input_negative_slope, false);
         input_negative_slope = -1.0f;
     }
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
     VocoderConvEpilogue finish = epilogue;
     finish.bias = nullptr; // Existing custom Conv1D already applies its bias.
     if ((weight->type == GGML_TYPE_F16 || weight->type == GGML_TYPE_F32) &&
@@ -3704,7 +3704,7 @@ ggml_tensor* conv_transpose1d(
     const char* profile_label,
     const VocoderConvEpilogue& epilogue
 ) {
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
     if ((weight->type == GGML_TYPE_F16 || weight->type == GGML_TYPE_F32) &&
         input->type == GGML_TYPE_F32 && input->nb[0] == sizeof(float)) {
         const int64_t frames = (input->ne[0] - 1) * stride + kernel_size - 2 * padding;
@@ -3723,7 +3723,7 @@ ggml_tensor* conv_transpose1d(
     if (ggml_is_quantized(weight->type)) {
         op_data.back().epilogue = epilogue;
         conv_epilogue_dependencies(result, epilogue);
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
         if (active_weight_cache)
             active_weight_cache->get(weight, op_data.back().cached_values, op_data.back().cached_scales);
 #endif
@@ -3942,7 +3942,7 @@ bool VocoderModel::load(ModelLoader& loader) {
     return true;
 }
 
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
 bool VocoderModel::load_pre_stage(ModelLoader& loader) {
     const std::string root =
         config_.tensor_prefix.empty()
@@ -4064,7 +4064,7 @@ static void snake_activation_op(ggml_tensor* dst, int ith, int nth, void*) {
             volatile float term = square / a;
             output[t] = x + term;
         }
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
         runtime_cooperate();
 #endif
     }
@@ -4078,7 +4078,7 @@ static ggml_tensor* inflect_conv1d(
     int kernel, int stride, int padding, int dilation, bool optional_biases,
     std::vector<VocoderQuantConv1dOpData>& ops, const char* label,
     const VocoderConvEpilogue& epilogue = {}, float input_negative_slope = -1.0f) {
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
     if (!ggml_is_quantized(weight->type)) {
         if (input_negative_slope >= 0.0f)
             input = ggml_leaky_relu(ctx, input, input_negative_slope, false);
@@ -4098,7 +4098,7 @@ static ggml_tensor* inflect_conv_transpose1d(
     int kernel, int stride, int padding,
     std::vector<QuantConvTranspose1dOpData>& ops, const char* label,
     const VocoderConvEpilogue& epilogue) {
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
     if (!ggml_is_quantized(weight->type)) {
         auto* result = quant_or_f16_conv_transpose_1d(
             ctx, weight, input, kernel, stride, padding, ops, label);
@@ -4198,7 +4198,7 @@ ggml_cgraph* VocoderModel::build_vocoder_graph(
     fprintf(stderr,
             "[VocoderModel] resblocks=%d/%d depth=%d/3 "
             "residual_convs=%d/%d im2col=%d"
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
             " packed_quant_dot=%d s8_dot=%d"
 #endif
             "\n",
@@ -4208,7 +4208,7 @@ ggml_cgraph* VocoderModel::build_vocoder_graph(
             n_ups * active_res * active_depth * 2,
             n_ups * n_res * 3 * 2,
             1
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
             , 1
             , runtime_has_s8_dot_blocks_32() ? 1 : 0
 #endif
@@ -4306,7 +4306,7 @@ ggml_cgraph* VocoderModel::build_vocoder_graph(
     return graph;
 }
 
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
 static std::vector<float> execute_vocoder_stage_graph(
     ggml_context* gctx,
     ggml_cgraph* graph,
@@ -4803,7 +4803,7 @@ std::vector<float> VocoderModel::vocode(
             n_frames, n_mels, n_frames * total_upsample());
 
     // Create graph context
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
     size_t gctx_size = 480 * 1024;
 #else
     size_t gctx_size = 1024 * 1024;
@@ -4964,7 +4964,7 @@ void VocoderModel::vocode_streaming(
         config_.activation == "snake" &&
         config_.tensor_prefix == "generator";
 
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
     constexpr int kLowMemoryMaxChunkFrames = 96;
     constexpr int kV1LowMemoryMinChunkFrames = 24;
     constexpr int kV2LowMemoryMinChunkFrames = 1;
@@ -4992,7 +4992,7 @@ void VocoderModel::vocode_streaming(
             n_frames, chunk_frames, low_memory_max_chunk_frames);
 #endif
 
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
     if (!legacy_v1_chunking &&
         chunk_frames > 0 &&
         chunk_frames < n_frames &&
@@ -5028,7 +5028,7 @@ void VocoderModel::vocode_streaming(
 
     if (legacy_v1_chunking) {
         int overlap = 64;
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
         overlap = 4;
 #endif
         if (chunk_frames <= overlap) {
@@ -5136,7 +5136,7 @@ void VocoderModel::vocode_streaming(
     std::vector<float> audio_chunk;
 
     int chunk_index = 0;
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
     int core_start = 0;
     while (core_start < n_frames) {
 #else
@@ -5164,7 +5164,7 @@ void VocoderModel::vocode_streaming(
 
         audio_chunk = vocode(
             mel_chunk, n_mels, input_frames, backend);
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
         if (audio_chunk.empty()) {
             if (runtime_cancelled()) {
                 return;
@@ -5199,7 +5199,7 @@ void VocoderModel::vocode_streaming(
                 chunk_index,
                 (unsigned)(now_ms() - chunk_start_ms));
         chunk_index++;
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
         core_start = core_end;
 #endif
     }

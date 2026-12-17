@@ -5,12 +5,12 @@
 namespace inflect {
 // Hot-loop helpers are forced inline: out-of-line calls pass their four
 // lanes through the stack, and GCC kept several of them out of line.
-#define INFLECT_HOT inline __attribute__((always_inline))
+#define HOT_INLINE inline __attribute__((always_inline))
 
 // A float's bits to and from an integer register. On the S3, GCC moved bit
 // casts through the stack (a store and a dependent load); rfr and wfr move
 // between the register files in one instruction.
-INFLECT_HOT uint32_t float_bits(float x) {
+HOT_INLINE uint32_t float_bits(float x) {
 #if defined(__XTENSA__) && defined(__XTENSA_HARD_FLOAT__)
     uint32_t bits;
     asm("rfr %0, %1" : "=a"(bits) : "f"(x));
@@ -19,7 +19,7 @@ INFLECT_HOT uint32_t float_bits(float x) {
     return __builtin_bit_cast(uint32_t, x);
 #endif
 }
-INFLECT_HOT float bits_float(uint32_t bits) {
+HOT_INLINE float bits_float(uint32_t bits) {
 #if defined(__XTENSA__) && defined(__XTENSA_HARD_FLOAT__)
     float x;
     asm("wfr %0, %1" : "=f"(x) : "a"(bits));
@@ -32,7 +32,7 @@ INFLECT_HOT float bits_float(uint32_t bits) {
 // expf to about 2 ulp (host-checked) using only float multiply-adds and an
 // exponent bit shift. libm expf measured ~600 cycles per call on the ESP32-S3.
 // Written without branches (conditional moves), like the four-lane version below.
-INFLECT_HOT float fast_exp(float x) {
+HOT_INLINE float fast_exp(float x) {
     x = x < -87.0f ? -87.0f : x;
     x = x > 88.0f ? 88.0f : x;
     const float t = x * 1.44269504f;
@@ -49,10 +49,10 @@ INFLECT_HOT float fast_exp(float x) {
     p = p * r + 1.0f;
     return p * bits_float(static_cast<uint32_t>(n + 127) << 23);
 }
-INFLECT_HOT float fast_sigmoid(float x) { return 1.0f / (1.0f + fast_exp(-x)); }
+HOT_INLINE float fast_sigmoid(float x) { return 1.0f / (1.0f + fast_exp(-x)); }
 // sinf and cosf for |x| < 6400 to about 1e-7 absolute, with float
 // multiply-adds only (libm calls cost hundreds of cycles on the ESP32-S3).
-INFLECT_HOT void fast_sincos(float x, float& sine, float& cosine) {
+HOT_INLINE void fast_sincos(float x, float& sine, float& cosine) {
     const float t = x * 0.636619772f; // 2/pi
     const int n = static_cast<int>(t < 0 ? t - 0.5f : t + 0.5f);
     // Cody-Waite reduction: pi/2 in three parts; n times the first two is exact.
@@ -78,13 +78,13 @@ INFLECT_HOT void fast_sincos(float x, float& sine, float& cosine) {
     sine = n & 2 ? -s : s;
     cosine = (n + 1) & 2 ? -c : c;
 }
-INFLECT_HOT float fast_cos(float x) { float s, c; fast_sincos(x, s, c); return c; }
+HOT_INLINE float fast_cos(float x) { float s, c; fast_sincos(x, s, c); return c; }
 // Four-lane versions for hot loops, with results identical to the scalar
 // functions. The S3 waits several cycles for each float result and GCC has
 // no pipeline model for it, so code runs in source order: each step is done
 // for four independent values before the next, filling those waits.
 #define FOUR_LANES _Pragma("GCC unroll 4") for (int l = 0; l < 4; ++l)
-INFLECT_HOT void fast_exp4(const float* __restrict in, float* __restrict out) {
+HOT_INLINE void fast_exp4(const float* __restrict in, float* __restrict out) {
     float x[4], t[4], r[4], p[4];
     int n[4];
     FOUR_LANES x[l] = in[l] < -87.0f ? -87.0f : in[l];
@@ -101,7 +101,7 @@ INFLECT_HOT void fast_exp4(const float* __restrict in, float* __restrict out) {
     FOUR_LANES p[l] = p[l] * r[l] + 1.0f;
     FOUR_LANES out[l] = p[l] * bits_float(static_cast<uint32_t>(n[l] + 127) << 23);
 }
-INFLECT_HOT void fast_sincos4(const float* __restrict in, float* __restrict sine, float* __restrict cosine) {
+HOT_INLINE void fast_sincos4(const float* __restrict in, float* __restrict sine, float* __restrict cosine) {
     float t[4], r[4], r2[4], sp[4], cp[4];
     int n[4];
     FOUR_LANES t[l] = in[l] * 0.636619772f;
@@ -129,7 +129,7 @@ INFLECT_HOT void fast_sincos4(const float* __restrict in, float* __restrict sine
 // 1 / d for four positive normal d, within about an ulp: a bit-trick
 // estimate and three Newton steps. A float division costs ~70 cycles on the
 // S3 and does not overlap with other work.
-INFLECT_HOT void fast_reciprocal4(const float* __restrict d, float* __restrict q) {
+HOT_INLINE void fast_reciprocal4(const float* __restrict d, float* __restrict q) {
     FOUR_LANES q[l] = bits_float(0x7EF311C7u - float_bits(d[l]));
     _Pragma("GCC unroll 3") // a loop kept the lanes on the stack
     for (int step = 0; step < 3; ++step) {

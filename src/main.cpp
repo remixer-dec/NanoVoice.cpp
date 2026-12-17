@@ -20,8 +20,8 @@
 #define INFLECT_GRIFFIN_LIM_ITERS 8
 #endif
 
-#define INFLECT_MAIN_STRINGIFY_IMPL(x) #x
-#define INFLECT_MAIN_STRINGIFY(x) INFLECT_MAIN_STRINGIFY_IMPL(x)
+#define TTS_STRINGIFY_IMPL(x) #x
+#define TTS_STRINGIFY(x) TTS_STRINGIFY_IMPL(x)
 
 static std::string normalize_backend(std::string value) {
     if (value.size() >= 2 &&
@@ -139,9 +139,9 @@ int main(int argc, char** argv) {
     int vocoder_chunk_frames = 0;
     int griffin_lim_iterations = INFLECT_GRIFFIN_LIM_ITERS;
     std::string vocoder_backend =
-        normalize_backend(INFLECT_MAIN_STRINGIFY(INFLECT_VOCODER_BACKEND));
+        normalize_backend(TTS_STRINGIFY(INFLECT_VOCODER_BACKEND));
 
-    if (const char* env = std::getenv("INFLECT_THREADS")) {
+    if (const char* env = std::getenv("TTS_THREADS")) {
         int parsed = std::atoi(env);
         if (parsed > 0) n_threads = parsed;
     }
@@ -156,7 +156,7 @@ int main(int argc, char** argv) {
         int parsed = std::atoi(env);
         if (parsed >= 0) griffin_lim_iterations = parsed;
     }
-#if defined(INFLECT_LOW_MEMORY)
+#if defined(LOW_MEMORY_DEVICE)
     if (vocoder_chunk_frames <= 0) {
         vocoder_chunk_frames = 11;
     }
