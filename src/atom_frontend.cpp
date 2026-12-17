@@ -220,7 +220,7 @@ Ids AtomFrontend::word(std::string value,int future,bool* spelled) const {
     const std::string lo=lower(value);
     // Literal blank POS tag, matching upstream --frontend rule-misaki.
     if(dotted_name(value)) return spell(value);
-    if(value=="a"||value=="A") return phones("ˈA");
+    if(value=="a"||value=="A") return phones("ˈA"); // the letter; process() guesses the article
     if(value=="an"||value=="An"||value=="AN") return phones("ɐn");
     if(value=="am"||value=="Am"||value=="AM") {
         if(value=="am"&&future>=0) return phones("ɐm");
@@ -364,6 +364,9 @@ AtomFrontendResult AtomFrontend::process(const std::string& text) const {
         } else ++i;
         tokens.push_back({input.substr(begin,i-begin),false,{}});
     }
+    auto is_word=[&](size_t n) {
+        return n<tokens.size()&&std::isalnum(static_cast<unsigned char>(tokens[n].text[0]));
+    };
     int future=-1;
     for(size_t n=tokens.size();n-->0;) {
         auto& t=tokens[n];
@@ -374,7 +377,12 @@ AtomFrontendResult AtomFrontend::process(const std::string& text) const {
         if(t.text.size()==1&&punctuation.find(t.text[0])!=std::string::npos) t.ids=phones(t.text.c_str());
         else if(t.text.find_first_not_of("',-._/")==std::string::npos) continue;
         else if(t.text=="—"||t.text=="…"||t.text=="“"||t.text=="”") t.ids=phones(t.text.c_str());
-        else {
+        else if((t.text=="a"||t.text=="A")&&is_word(n+1)&&(t.text=="a"||!is_word(n-1))) {
+            // Misaki reads "a" as ɐ only with a determiner POS tag, else as
+            // the letter ˈA. Without a tagger, guess the determiner: "a"
+            // before a word, but not a capital A after one ("plan A works").
+            t.ids=phones("ɐ");
+        } else {
             bool spelled=false;
             t.ids=word(t.text,future,&spelled);
             if(t.ids.empty()) throw std::invalid_argument("cannot pronounce Atom word: "+t.text);
