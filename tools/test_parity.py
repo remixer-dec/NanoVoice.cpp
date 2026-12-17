@@ -64,7 +64,7 @@ def normalized_arch() -> str:
 
 
 def default_binary_path(tts_dir: Path) -> Path:
-    return tts_dir / "build" / f"{normalized_os()}-{normalized_arch()}" / "inflect-sano"
+    return tts_dir / "build" / f"{normalized_os()}-{normalized_arch()}" / "nanovoice"
 
 
 def clone_reference(repo_url: str, ref_dir: Path, refresh: bool) -> None:
@@ -161,8 +161,8 @@ def legacy_main(argv: list[str] | None = None) -> int:
     parser.add_argument("--work-dir", type=Path, default=Path("build/parity"))
     parser.add_argument("--text", default=TEXT)
     parser.add_argument("--speaker", default="mark")
-    parser.add_argument("--binary", type=Path, default=None, help="Use this inflect-sano executable instead of the default build/<os>-<arch>/inflect-sano.")
-    parser.add_argument("--skip-build", action="store_true", help="Do not run tools/build.sh; requires an existing --binary or default build/<os>-<arch>/inflect-sano.")
+    parser.add_argument("--binary", type=Path, default=None, help="Use this nanovoice executable instead of the default build/<os>-<arch>/nanovoice.")
+    parser.add_argument("--skip-build", action="store_true", help="Do not run tools/build.sh; requires an existing --binary or default build/<os>-<arch>/nanovoice.")
     parser.add_argument("--refresh", action="store_true", help="Delete and reclone the reference repo.")
     parser.add_argument("--keep-going", action="store_true", help="Print all diagnostics before returning failure.")
     parser.add_argument("--min-acoustic-cosine", type=float, default=0.99999)
@@ -235,7 +235,7 @@ def legacy_main(argv: list[str] | None = None) -> int:
     if not args.skip_build:
         run(["./tools/build.sh"], cwd=tts_dir)
     if not binary.exists():
-        raise FileNotFoundError(f"missing inflect-sano executable: {binary}")
+        raise FileNotFoundError(f"missing nanovoice executable: {binary}")
 
     run(
         [
@@ -352,6 +352,8 @@ def atom_main(argv: list[str]) -> int:
     parser.add_argument("--work-dir", type=Path, default=Path("build/atom-parity"))
     parser.add_argument("--network-only", action="store_true")
     parser.add_argument("--atom-quantize-probe", action="store_true", help="50-sentence, six-voice duration and aligned feature accuracy probe")
+    parser.add_argument("--atom-candidate", type=Path, action="append", default=[], metavar="GGUF",
+                        help="with --atom-quantize-probe, compare these GGUFs (exact activations) instead of precision modes")
     parser.add_argument("--atom-lexicon", type=Path)
     parser.add_argument("--text-file", type=Path, default=Path(__file__).with_name("atom-corpus.txt"))
     parser.add_argument("--atom-sweep", action="store_true", help="measure K/pruning/FIR grid against identical-noise exact DSP")
@@ -419,11 +421,13 @@ def atom_quantize_probe(args, root, comparator) -> int:
     sentences = [line.strip() for line in args.text_file.read_text().splitlines() if line.strip()]
     if len(sentences) < 50 or len(set(sentences)) != len(sentences):
         raise ValueError("quantization gate requires at least 50 distinct sentences")
-    modes = [("f32-table", "f32", "table"), ("int8", "int8", "table"),
-             ("int8-weights", "int8-weights", "table"), ("f16", "f16", "table")]
+    binary, model = str(args.binary.resolve()), str(args.gguf.resolve())
+    modes = [(mode, model, ["--atom-precision", mode.split("-table")[0], "--atom-activations", "table"])
+             for mode in ("f32-table", "int8", "int8-weights", "f16")]
+    if args.atom_candidate:
+        modes = [(path.stem, str(path.resolve()), []) for path in args.atom_candidate]
     voices = ["hope", "sophia", "cassidy", "james", "jasper", "mark"]
     read = comparator["atom_read_values"]
-    binary, model = str(args.binary.resolve()), str(args.gguf.resolve())
     args.work_dir.mkdir(parents=True, exist_ok=True)
     records = []
 
@@ -455,14 +459,20 @@ def atom_quantize_probe(args, root, comparator) -> int:
                 if std is None:
                     std = read(base / "weights/f0_std.f32", "f32", 6)
                 durations = read(base / "durations.i32", "i32")
+                # Near-ties don't count: tokens whose reference duration
+                # expm1(x) lies closer to a rounding boundary than F16
+                # rounding of x moves it (|x| * 2^-11 relative).
+                ties = [abs(math.expm1(x) % 1 - 0.5) < math.exp(x) * abs(x) * 2**-11
+                        for x in read(base / "log_duration.f32", "f32", len(durations))]
                 reference = {name: read(base / (name + ".f32"), "f32") for name in
                              ("f0_norm", "harmonic_log", "noise_log")}
-                for mode, precision, activations in modes:
-                    execute(command + ["--atom-precision", precision, "--atom-activations", activations,
-                            "--atom-alignment-durations", str(base / "durations.i32")], candidate)
+                for mode, path, options in modes:
+                    execute([binary, "--atom-model", path] + command[3:] + options +
+                            ["--atom-alignment-durations", str(base / "durations.i32")], candidate)
                     actual = read(candidate / "durations.i32", "i32", len(durations))
                     record = dict(sentence=number, voice=voice, mode=mode, tokens=len(durations),
-                                  duration_mismatches=sum(a != b for a, b in zip(durations, actual)),
+                                  duration_mismatches=sum(a != b and not tie for a, b, tie in zip(durations, actual, ties)),
+                                  near_tie_mismatches=sum(a != b and tie for a, b, tie in zip(durations, actual, ties)),
                                   reference_frames=sum(durations), predicted_frames=sum(actual), features={})
                     for name, scale in (("f0_norm", std[speaker] * 1200 / math.log(2)),
                                         ("harmonic_log", 20 / math.log(10)),
@@ -481,6 +491,7 @@ def atom_quantize_probe(args, root, comparator) -> int:
         subset = [r for r in records if r["mode"] == mode]
         result = dict(mode=mode, cases=len(subset), tokens=sum(r["tokens"] for r in subset),
                       duration_mismatches=sum(r["duration_mismatches"] for r in subset),
+                      near_tie_mismatches=sum(r["near_tie_mismatches"] for r in subset),
                       cases_with_duration_mismatch=sum(r["duration_mismatches"] > 0 for r in subset))
         result["duration_gate_passed"] = result["duration_mismatches"] == 0
         for name in ("f0_norm", "harmonic_log", "noise_log"):
@@ -493,7 +504,7 @@ def atom_quantize_probe(args, root, comparator) -> int:
     report = dict(schema="atom-precision-probe-v1", sentences=sentences, voices=voices,
         model_sha256=hashlib.sha256(args.gguf.read_bytes()).hexdigest(),
         feature_alignment="F32 reference durations; predicted durations are compared independently",
-        activations="table in all candidates; exact F32 baseline", listening="pending",
+        activations="exact" if args.atom_candidate else "table in all candidates; exact F32 baseline", listening="pending",
         device_qualified=False, summary=summary, cases=records)
     (args.work_dir / "precision.json").write_text(json.dumps(report, indent=2, allow_nan=False)+"\n")
     # This is an experiment report. Failed experimental modes do not mask one another.
@@ -505,7 +516,6 @@ def atom_sweep(args, root, comparator, cases) -> int:
     import tempfile
     import time
     read = comparator["atom_read_values"]
-    binary, model = str(args.binary.resolve()), str(args.gguf.resolve())
     args.work_dir.mkdir(parents=True, exist_ok=True)
     totals = {}
     records = []

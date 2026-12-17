@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 
 import numpy as np
 
@@ -269,18 +270,27 @@ def build_ggml_quantizer() -> Path:
     return GGML_QUANTIZER
 
 
-def ggml_quantize(tensor: np.ndarray, quant_name: str) -> np.ndarray:
+def ggml_quantize(tensor: np.ndarray, quant_name: str,
+                  importance: np.ndarray | None = None) -> np.ndarray:
+    """`importance` (same shape, optional) weights each element's error."""
     quantizer = build_ggml_quantizer()
     tensor = np.ascontiguousarray(tensor, dtype=np.float32)
     rows = int(np.prod(tensor.shape[:-1]))
     columns = tensor.shape[-1]
-    process = subprocess.run(
-        [quantizer, quant_name, str(rows), str(columns)],
-        input=tensor.tobytes(order="C"),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-    )
+    command = [quantizer, quant_name, str(rows), str(columns)]
+    with tempfile.NamedTemporaryFile(suffix=".f32") as weights:
+        if importance is not None:
+            weights.write(np.ascontiguousarray(
+                np.broadcast_to(importance, tensor.shape), dtype=np.float32).tobytes())
+            weights.flush()
+            command.append(weights.name)
+        process = subprocess.run(
+            command,
+            input=tensor.tobytes(order="C"),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
     if process.returncode != 0:
         raise RuntimeError(
             process.stderr.decode("utf-8", errors="replace").strip()

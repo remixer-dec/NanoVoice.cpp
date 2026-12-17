@@ -19,6 +19,9 @@ struct ChotuState {
     std::array<float,212> ola_tail{};
     float phase = 0;
     int64_t enc_pos = 0, dec_pos = 0, noise_pos = 0;
+    uint32_t stage_ms[4] = {}; // encoder, decoder, vocoder network, synthesis
+    uint64_t matrix_cycles[4] = {}; // the stages' matrix time, fused input preparation included
+    uint64_t attention_cycles = 0; // part of the decoder
     void reset();
 };
 
@@ -28,7 +31,11 @@ struct ChotuState {
 class ChotuModel {
 public:
     static constexpr int kVoices = 8, kVoiceWidth = 224, kHop = 300;
-    static constexpr int kChunk = 8, kLookahead = 8;
+    // The reference streams 8 phonemes per call. The 8-phoneme lookahead
+    // covers the encoder's receptive field (4 loops x 2 phonemes) and far
+    // more than the decoder's 16 frames, so larger commits give the same
+    // audio with less recomputed lookahead.
+    static constexpr int kChunk = 32, kLookahead = 8;
     void load(const std::string& path);
     const std::vector<std::string>& voices() const { return voices_; }
     const float* voice(int index) const;
@@ -36,8 +43,21 @@ public:
     void step(const std::vector<int32_t>& ids, int commit, const float* voice,
               ChotuState& state, std::vector<float>& audio) const;
 private:
+    // A matrix as stored in the GGUF, expanded row by row where it is used.
+    struct Packed {
+        int type = 0;
+        bool flat = false; // Q2_K blocks run across rows
+        size_t size = 0;   // logical values
+        std::vector<uint8_t, AtomAllocator<uint8_t>> bytes;
+    };
     const ChotuFloats& w(const std::string& name) const;
+    // y[rows, out] = (accumulate ? y : 0) + load(...) . W^T + b, for the
+    // matrix `name` and, for "*.weight", its "*.bias".
+    void dense_into(const std::string& name, int rows, int in, int out, const AtomRowLoader& load,
+                    float* y, bool accumulate = false) const;
+    ChotuFloats dense(const ChotuFloats& x, int rows, int in, int out, const std::string& name) const;
     std::map<std::string, ChotuFloats> weights_;
+    std::map<std::string, Packed> matrices_;
     std::vector<std::string> voices_;
     std::vector<float> twiddles_; // 512-point FFT, cos/sin interleaved
 };

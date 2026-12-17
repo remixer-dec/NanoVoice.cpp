@@ -1,5 +1,6 @@
 #include "chotu_synthesizer.h"
 #include "memory_trace.h"
+#include "parallel.h"
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -15,6 +16,8 @@ bool ChotuSynthesizer::load(const std::string& model_path, const std::string& le
         if (!lexicon_path.empty()) frontend_.load(lexicon_path);
         state_.reset();
         loaded_ = true;
+        static bool benchmarked = false;
+        if (!benchmarked) { benchmarked = true; atom_kernel_benchmark(); }
         std::fprintf(stderr, "[Chotu] load model_ms=%u lexicon_ms=%u\n",
                      model_loaded - started, runtime_now_ms() - model_loaded);
     } catch (const std::exception& error) {
@@ -26,7 +29,9 @@ bool ChotuSynthesizer::load(const std::string& model_path, const std::string& le
 bool ChotuSynthesizer::synthesize_ids(const std::vector<int32_t>& ids, int voice, AudioCallback callback) {
     if (!loaded_ || !callback || ids.size() < 3) return false;
     try {
+        ParallelScope parallel; // second core for the model's heavy loops
         state_.reset();
+        atom_matrix_profile(); // reset
         std::vector<float> audio;
         std::vector<int32_t> chunk;
         for (size_t pos = 0; pos < ids.size();) {
@@ -42,6 +47,16 @@ bool ChotuSynthesizer::synthesize_ids(const std::vector<int32_t>& ids, int voice
             runtime_cooperate();
 #endif
         }
+        const uint32_t* ms = state_.stage_ms;
+        auto mc = [](uint64_t cycles) { return static_cast<unsigned>(cycles / 1000000); };
+        std::fprintf(stderr, "[ChotuStage] encoder_ms=%u (matrix_mcycles=%u) decoder_ms=%u (matrix_mcycles=%u"
+                     " attention_mcycles=%u) vocoder_ms=%u (matrix_mcycles=%u) synthesis_ms=%u\n",
+                     ms[0], mc(state_.matrix_cycles[0]), ms[1], mc(state_.matrix_cycles[1]),
+                     mc(state_.attention_cycles), ms[2], mc(state_.matrix_cycles[2]), ms[3]);
+        const AtomMatrixProfile matrix = atom_matrix_profile();
+        std::fprintf(stderr, "[ChotuMatrix] both cores: fill_mcycles=%u expand_mcycles=%u dot_mcycles=%u"
+                     " macs_m=%u dot_cycles_per_mac=%.2f\n", mc(matrix.fill_cycles), mc(matrix.expand_cycles),
+                     mc(matrix.dot_cycles), mc(matrix.macs), matrix.macs ? double(matrix.dot_cycles) / matrix.macs : 0.0);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "[Chotu] synthesis failed: %s\n", error.what());
         return false;

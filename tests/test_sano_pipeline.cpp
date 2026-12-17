@@ -359,7 +359,7 @@ int main() {
     runtime.dot_s8_scaled_blocks_32 = scaled_dot;
     inflect::configure_runtime(runtime);
     quantized_convolutions(backend);
-    char path[] = "/tmp/inflect-sano-test-XXXXXX";
+    char path[] = "/tmp/nanovoice-test-XXXXXX";
     const int fd = mkstemp(path);
     require(fd >= 0, "temporary GGUF");
     close(fd);

@@ -19,7 +19,7 @@ target_os="$(uname -s | tr '[:upper:]' '[:lower:]')"
 target_arch="$(uname -m)"
 [[ "$target_os" != darwin ]] || target_os=macos
 [[ "$target_arch" != aarch64 ]] || target_arch=arm64
-BIN="${BIN:-$ROOT_DIR/build/$target_os-$target_arch/inflect-sano}"
+BIN="${BIN:-$ROOT_DIR/build/$target_os-$target_arch/nanovoice}"
 PYTHON="${PYTHON:-python}"
 CONVERTER="${CONVERTER:-$SCRIPT_DIR/convert_sano.py}"
 LEXICON_COMPILER="${LEXICON_COMPILER:-$SCRIPT_DIR/compile-sano-lexicon.py}"

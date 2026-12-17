@@ -1,6 +1,6 @@
 #include "atom_dsp.h"
 #include "atom_dsp_kernels.h"
-#include "atom_math.h"
+#include "fast_math.h"
 #include "inflect-nano.h"
 #include "memory_trace.h"
 #include <algorithm>
@@ -135,7 +135,7 @@ AtomAudio AtomDspFast::render(const AtomModel& model,const AtomFeatures& f,
     AtomFastStats stats;
     const float mean=model.weight("f0_mean")[f.speaker],std=model.weight("f0_std")[f.speaker];
     const auto& theta=model.weight("theta");
-    auto f0=[&](int pos) { return std::clamp(atom_exp(sample(f.f0_norm,pos,1)*std+mean),20.0f,10800.0f); };
+    auto f0=[&](int pos) { return std::clamp(fast_exp(sample(f.f0_norm,pos,1)*std+mean),20.0f,10800.0f); };
     const float prune_ratio=std::pow(10.0f,-options.prune_db/20);
     // Without FIR folding the harmonic phase offsets are constant, so the
     // double-precision conversion runs once instead of in every block.
@@ -160,7 +160,7 @@ AtomAudio AtomDspFast::render(const AtomModel& model,const AtomFeatures& f,
                 log_gain+=interpolate(response->log_magnitude.data(),513,hf*(512.0f/12000));
                 edge.phase[h]+=interpolate(response->phase.data(),513,hf*(512.0f/12000));
             }
-            edge.amp[h]=atom_exp(log_gain)*voicing;
+            edge.amp[h]=fast_exp(log_gain)*voicing;
         }
     };
     Edge left,right;
@@ -168,14 +168,14 @@ AtomAudio AtomDspFast::render(const AtomModel& model,const AtomFeatures& f,
     for(int start=0;start<samples;start+=options.control_step) {
         int n=std::min(options.control_step,samples-start);
         float fleft=f0(start),fright=f0(start+n);
-        float vleft=atom_sigmoid(sample(f.voiced_logits,start,1)),vright=atom_sigmoid(sample(f.voiced_logits,start+n,1));
+        float vleft=fast_sigmoid(sample(f.voiced_logits,start,1)),vright=fast_sigmoid(sample(f.voiced_logits,start+n,1));
         // libm rounding and float division cost hundreds of cycles on the S3.
         const float inverse_n=1.0f/n;
         std::array<uint32_t,60> phases;
         for(int s=0;s<n;++s) {
             phases[s]=phase;
             float frequency=fleft+(fright-fleft)*(s*inverse_n);
-            phase+=static_cast<uint32_t>(atom_round(frequency*phase_per_hz));
+            phase+=static_cast<uint32_t>(fast_round(frequency*phase_per_hz));
         }
         ++stats.blocks;
         if(vleft<1e-3f&&vright<1e-3f) { ++stats.skipped_blocks; stats.skipped_samples+=n; continue; }
@@ -199,8 +199,8 @@ AtomAudio AtomDspFast::render(const AtomModel& model,const AtomFeatures& f,
             offsets[count]=options.fold_harmonic_fir?phase_offset(left_phase[h]):theta_offsets[h];
             offset_steps[count]=options.fold_harmonic_fir?phase_offset((right_phase[h]-left_phase[h])/n):0;
             const float from=left_amp[h]*amplitude_scale,to=right_amp[h]*amplitude_scale;
-            amplitudes[count]=atom_round(from);
-            amplitude_steps[count]=atom_round((to-from)*inverse_n);
+            amplitudes[count]=fast_round(from);
+            amplitude_steps[count]=fast_round((to-from)*inverse_n);
             ++count;
         }
         stats.kept_harmonics+=count;
@@ -238,7 +238,7 @@ AtomAudio AtomDspFast::render(const AtomModel& model,const AtomFeatures& f,
             int band=t.noise_band[b]; float alpha=t.noise_alpha[b];
             float lo=std::clamp(f.noise_log[source*24+band],-12.0f,6.0f);
             float hi=std::clamp(f.noise_log[source*24+band+1],-12.0f,6.0f);
-            float gain=atom_exp(lo*(1-alpha)+hi*alpha);
+            float gain=fast_exp(lo*(1-alpha)+hi*alpha);
             std::complex<float> value(spectrum[2*b],spectrum[2*b+1]);
             value*=gain;
             if(options.fold_noise_fir) value*=std::complex<float>(response->bins[2*b],response->bins[2*b+1]);

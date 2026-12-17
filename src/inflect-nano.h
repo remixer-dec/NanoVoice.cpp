@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -120,6 +121,20 @@ uint32_t runtime_now_cycles();
 void* runtime_alloc_scratch(size_t bytes, ScratchMemoryKind kind);
 void runtime_free_scratch(void* ptr);
 void runtime_trace_heap(const char* label);
+
+// 16-byte aligned scratch, by default in internal RAM when available.
+struct ScratchBuffer {
+    void* base;
+    void* data;
+    explicit ScratchBuffer(size_t bytes, ScratchMemoryKind kind = ScratchMemoryKind::InternalPreferred)
+        : base(runtime_alloc_scratch(bytes + 15, kind)), data(nullptr) {
+        if (!base) throw std::bad_alloc();
+        data = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(base) + 15) & ~uintptr_t(15));
+    }
+    ~ScratchBuffer() { runtime_free_scratch(base); }
+    ScratchBuffer(const ScratchBuffer&) = delete;
+    ScratchBuffer& operator=(const ScratchBuffer&) = delete;
+};
 bool runtime_cancelled();
 #if defined(INFLECT_LOW_MEMORY)
 void runtime_cooperate();

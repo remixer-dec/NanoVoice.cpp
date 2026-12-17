@@ -6,8 +6,8 @@
 namespace inflect {
 // Text -> Misaki phonemes (Atom's ALX2 frontend code; the phoneme
 // vocabularies are identical) -> streaming Chotu calls. Each sentence starts from a fresh
-// state; audio is emitted after every call (8 phonemes), so playback can
-// begin before the sentence is finished. Callbacks borrow the samples.
+// state; audio is emitted after every call (up to 32 phonemes), so playback
+// can begin before the sentence is finished. Callbacks borrow the samples.
 class ChotuSynthesizer {
 public:
     bool load(const std::string& model_path, const std::string& lexicon_path);

@@ -1,5 +1,6 @@
 #include "atom_synthesizer.h"
 #include "memory_trace.h"
+#include "parallel.h"
 #include "utils.h"
 #include <algorithm>
 #include <array>
@@ -27,6 +28,7 @@ bool AtomSynthesizer::load(const std::string& model_path,const std::string& lexi
 bool AtomSynthesizer::synthesize(const std::string& text,const AtomSynthParams& params,AudioCallback callback) {
     if(!loaded_||!callback) return false;
     try {
+        ParallelScope parallel; // second core for float matrices
         model_.set_precision(params.precision);
         model_.set_table_activations(params.table_activations);
         size_t cursor=0,sentences=0,total_samples=0;

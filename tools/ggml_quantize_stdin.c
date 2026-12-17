@@ -94,19 +94,20 @@ static enum ggml_type parse_type(const char * name) {
     return GGML_TYPE_COUNT;
 }
 
-static size_t quantize_rows(enum ggml_type type, const float * input, void * output, int64_t rows, int64_t cols) {
+static size_t quantize_rows(enum ggml_type type, const float * input, void * output, int64_t rows, int64_t cols,
+                            const float * w) {
     switch (type) {
-        case GGML_TYPE_Q2_K: return quantize_q2_K(input, output, rows, cols, NULL);
-        case GGML_TYPE_Q3_K: return quantize_q3_K(input, output, rows, cols, NULL);
-        case GGML_TYPE_Q4_K: return quantize_q4_K(input, output, rows, cols, NULL);
-        case GGML_TYPE_Q5_K: return quantize_q5_K(input, output, rows, cols, NULL);
-        case GGML_TYPE_Q6_K: return quantize_q6_K(input, output, rows, cols, NULL);
-        case GGML_TYPE_Q1_0: return quantize_q1_0(input, output, rows, cols, NULL);
-        case GGML_TYPE_Q2_0: return quantize_q2_0(input, output, rows, cols, NULL);
-        case GGML_TYPE_Q4_0: return quantize_q4_0(input, output, rows, cols, NULL);
-        case GGML_TYPE_Q4_1: return quantize_q4_1(input, output, rows, cols, NULL);
-        case GGML_TYPE_Q5_0: return quantize_q5_0(input, output, rows, cols, NULL);
-        case GGML_TYPE_Q8_0: return quantize_q8_0(input, output, rows, cols, NULL);
+        case GGML_TYPE_Q2_K: return quantize_q2_K(input, output, rows, cols, w);
+        case GGML_TYPE_Q3_K: return quantize_q3_K(input, output, rows, cols, w);
+        case GGML_TYPE_Q4_K: return quantize_q4_K(input, output, rows, cols, w);
+        case GGML_TYPE_Q5_K: return quantize_q5_K(input, output, rows, cols, w);
+        case GGML_TYPE_Q6_K: return quantize_q6_K(input, output, rows, cols, w);
+        case GGML_TYPE_Q1_0: return quantize_q1_0(input, output, rows, cols, w);
+        case GGML_TYPE_Q2_0: return quantize_q2_0(input, output, rows, cols, w);
+        case GGML_TYPE_Q4_0: return quantize_q4_0(input, output, rows, cols, w);
+        case GGML_TYPE_Q4_1: return quantize_q4_1(input, output, rows, cols, w);
+        case GGML_TYPE_Q5_0: return quantize_q5_0(input, output, rows, cols, w);
+        case GGML_TYPE_Q8_0: return quantize_q8_0(input, output, rows, cols, w);
         default: return 0;
     }
 }
@@ -143,8 +144,8 @@ static int write_exact(const void * src, size_t n) {
 }
 
 int main(int argc, char ** argv) {
-    if (argc != 4) {
-        fprintf(stderr, "usage: %s TYPE ROWS COLS\n", argv[0]);
+    if (argc != 4 && argc != 5) {
+        fprintf(stderr, "usage: %s TYPE ROWS COLS [IMPORTANCE]\n", argv[0]);
         return 2;
     }
 
@@ -182,7 +183,24 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
-    size_t got = quantize_rows(type, input, output, rows, cols);
+    // Optional per-element importance (ROWS*COLS float32, llama.cpp imatrix
+    // style). Rows are quantized one at a time so each gets its own weights.
+    size_t got = 0;
+    if (argc == 5) {
+        float * importance = (float *)malloc(in_bytes);
+        FILE * file = fopen(argv[4], "rb");
+        const int ok = importance && file && fread(importance, 1, in_bytes, file) == in_bytes;
+        if (file) fclose(file);
+        if (!ok) {
+            fprintf(stderr, "failed to read %zu importance bytes from %s\n", in_bytes, argv[4]);
+            return 1;
+        }
+        for (int64_t r = 0; r < rows; ++r)
+            got += quantize_rows(type, input + r * cols, (uint8_t *)output + r * row_bytes, 1, cols, importance + r * cols);
+        free(importance);
+    } else {
+        got = quantize_rows(type, input, output, rows, cols, NULL);
+    }
     if (got != out_bytes) {
         fprintf(stderr, "quantized size mismatch: got=%zu expected=%zu\n", got, out_bytes);
         free(input);

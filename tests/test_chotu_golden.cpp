@@ -1,6 +1,8 @@
 // Replays golden/chotu-v0.3 (tools/dump-chotu-golden.py) through ChotuModel and
 // compares every probed intermediate, the carried state and the audio.
 #include "chotu_model.h"
+#include "parallel.h"
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -83,20 +85,49 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < model.voices().size(); ++i) if (model.voices()[i] == voice_name) voice = i;
         ChotuState state; state.reset();
         std::vector<float> audio;
+        std::vector<std::pair<int, std::vector<int32_t>>> chunks;
         for (int chunk = 0; std::getline(script, line); ++chunk) {
             std::istringstream fields(line);
             int commit; fields >> commit;
             std::vector<int32_t> ids; for (int id; fields >> id;) ids.push_back(id);
+            chunks.emplace_back(commit, ids);
             const size_t before = audio.size();
             g_probes.clear();
             model.step(ids, commit, model.voice(voice), state, audio);
             const std::string prefix = g_dir + "/" + name + "/chunk" + std::to_string(chunk) + "/";
             const std::string label = std::string(name) + "/" + std::to_string(chunk) + "/";
             std::vector<float> want;
-            for (const auto& [probe, got] : g_probes)
-                if (read_raw(prefix + probe, want))
+            // The decoder skips lookahead frames that cannot reach the
+            // output; only the committed frames and the one lookahead frame
+            // the vocoder reads are compared.
+            const auto& durations = g_probes["dur_frames"];
+            size_t used = 1, total = 0;
+            for (size_t i = 0; i < durations.size(); ++i) (i < static_cast<size_t>(commit) ? used : total) += durations[i];
+            total += used - 1;
+            for (auto [probe, got] : g_probes)
+                if (read_raw(prefix + probe, want)) {
+                    if (probe.rfind("dec_", 0) == 0 || probe == "head") {
+                        const size_t width = want.size() / total, rows = std::min(used, total);
+                        want.resize(rows * width); got.resize(rows * width);
+                    }
                     compare(label + probe, got, want, 2e-4, probe.rfind("voc_pulse", 0) == 0 ||
                             probe.rfind("voc_spec", 0) == 0 || probe == "voc_frames" ? 40 : 0);
+                }
+            // Lookahead durations are recomputed by the next call: count each
+            // phoneme once. Near-ties don't count: phonemes whose reference
+            // duration exp(x) lies closer to a rounding boundary than F16
+            // rounding of x moves it (|x| * 2^-11 relative).
+            std::vector<float> log_want;
+            if (g_probes.count("dur_frames") && read_raw(prefix + "dur_frames", want) &&
+                read_raw(prefix + "dur_log", log_want)) {
+                std::vector<float> got(g_probes["dur_frames"].begin(), g_probes["dur_frames"].begin() + commit);
+                want.resize(commit);
+                for (int i = 0; i < commit; ++i) {
+                    const double x = std::clamp(log_want[i], 0.0f, 4.5f), frames = std::exp(x);
+                    if (std::abs(frames - std::floor(frames) - 0.5) < frames * x * std::ldexp(1.0, -11)) got[i] = want[i];
+                }
+                compare(label + "dur_committed", got, want, 2e-4);
+            }
             if (read_raw(prefix + "audio", want))
                 compare(label + "audio", std::vector<float>(audio.begin() + before, audio.end()), want, 0, 40);
             if (read_raw(prefix + "state_enc_kv", want))
@@ -114,6 +145,14 @@ int main(int argc, char** argv) {
         }
         std::vector<float> want;
         if (read_raw(g_dir + "/" + name + "/audio", want)) compare(std::string(name) + "/audio", audio, want, 0, 40);
+        // Splitting work between two threads must not change a single sample.
+        ParallelScope parallel;
+        ChotuState split; split.reset();
+        std::vector<float> again;
+        for (const auto& [commit, ids] : chunks) model.step(ids, commit, model.voice(voice), split, again);
+        const bool same = again == audio;
+        std::printf("%s %s/two-threads identical\n", same ? "ok  " : "FAIL", name);
+        g_ok &= same;
     }
     std::puts(g_ok ? "chotu golden: PASS" : "chotu golden: FAIL");
     return g_ok ? 0 : 1;

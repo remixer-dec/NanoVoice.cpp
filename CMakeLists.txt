@@ -73,31 +73,31 @@ set(INFLECT_SOURCES
     src/v2_frontend.cpp
     src/v2_model.cpp
 )
-add_executable(inflect-sano src/main.cpp ${INFLECT_SOURCES})
+add_executable(nanovoice src/main.cpp ${INFLECT_SOURCES})
 
-target_include_directories(inflect-sano PRIVATE
+target_include_directories(nanovoice PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/ggml/include
 )
 
-target_link_libraries(inflect-sano PRIVATE ggml)
+target_link_libraries(nanovoice PRIVATE ggml)
 
-set_target_properties(inflect-sano PROPERTIES
+set_target_properties(nanovoice PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/${INFLECT_TARGET_TRIPLE}"
 )
 foreach(config DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
-    set_target_properties(inflect-sano PROPERTIES
+    set_target_properties(nanovoice PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY_${config} "${CMAKE_BINARY_DIR}/${INFLECT_TARGET_TRIPLE}"
     )
 endforeach()
 
 if(INFLECT_V2_ESPEAK_FALLBACK)
-    target_compile_definitions(inflect-sano PRIVATE INFLECT_V2_ESPEAK_FALLBACK)
+    target_compile_definitions(nanovoice PRIVATE INFLECT_V2_ESPEAK_FALLBACK)
 endif()
 
 if(INFLECT_PROFILE_ACOUSTIC_OPS)
     target_compile_definitions(
-        inflect-sano PRIVATE INFLECT_PROFILE_ACOUSTIC_OPS=1)
+        nanovoice PRIVATE INFLECT_PROFILE_ACOUSTIC_OPS=1)
 endif()
 
 if(BUILD_TESTING)
@@ -107,7 +107,7 @@ if(BUILD_TESTING)
     find_package(Python3 COMPONENTS Interpreter QUIET)
     if(Python3_Interpreter_FOUND)
         add_test(NAME atom-tools COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_atom_tools.py --binary $<TARGET_FILE:inflect-sano>)
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_atom_tools.py --binary $<TARGET_FILE:nanovoice>)
     endif()
     add_executable(test-sano-pipeline tests/test_sano_pipeline.cpp ${INFLECT_SOURCES})
     target_include_directories(test-sano-pipeline PRIVATE src ggml/include)
@@ -117,6 +117,10 @@ if(BUILD_TESTING)
     add_executable(test-chotu-golden tests/test_chotu_golden.cpp ${INFLECT_SOURCES})
     target_include_directories(test-chotu-golden PRIVATE src ggml/include)
     target_link_libraries(test-chotu-golden PRIVATE ggml)
+    # Input statistics for tools/quantize_{chotu,atom}.py --stats.
+    add_executable(quant-calibrate tools/quant_calibrate.cpp ${INFLECT_SOURCES})
+    target_include_directories(quant-calibrate PRIVATE src ggml/include)
+    target_link_libraries(quant-calibrate PRIVATE ggml)
     if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/golden/chotu-v0.3 AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/models/chotu-v0.3-f32.gguf)
         add_test(NAME chotu-golden COMMAND test-chotu-golden
             ${CMAKE_CURRENT_SOURCE_DIR}/models/chotu-v0.3-f32.gguf ${CMAKE_CURRENT_SOURCE_DIR}/golden/chotu-v0.3)

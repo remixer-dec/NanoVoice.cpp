@@ -3,6 +3,7 @@
 #include "model_loader.h"
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <limits>
 #include <new>
@@ -34,6 +35,32 @@ using AtomFloats = std::vector<float,AtomAllocator<float>>;
 using AtomSamples = std::vector<double,AtomAllocator<double>>;
 // y[rows, out] = x[rows, in] . w[out, in]^T, using esp-dsp dot products on device.
 void atom_float_matrix(const float* x,size_t rows,int in,int out,const AtomFloats& w,float* y);
+
+// c[m][k] = a[m][n] . b[n][k], each output summed in order over n; esp-dsp's
+// S3 matrix product on device (16-byte aligned arrays, m, n, k multiples of 4).
+void atom_multiply(const float* a, const float* b, float* c, int m, int n, int k);
+
+// Weight matrix [out][in] for atom_matrix(), rows stored as any GGML type
+// (F32, F16, Q8_0, Q4_0, Q2_K, ...) and expanded to floats where used.
+// row_bytes is the stored row stride; 0 when blocks run across rows (flat
+// Q2_K, see ModelLoader::read_f32).
+struct AtomMatrix {
+    const void* data = nullptr;
+    int type = GGML_TYPE_F32;
+    int in = 0, out = 0;
+    size_t row_bytes = 0;
+};
+// Writes input row r (`in` floats) to `row`; called from both cores.
+using AtomRowLoader = std::function<void(int r, float* row)>;
+// y[rows, out] = (accumulate ? y : 0) + load(...) . w^T + bias (bias may be null).
+void atom_matrix(const AtomMatrix& w, int rows, const AtomRowLoader& load, const float* bias,
+                 bool accumulate, float* y);
+// Cycles both cores spent in atom_matrix since the last call (then reset):
+// loading input rows, expanding weight rows, dot products and stores.
+struct AtomMatrixProfile { uint64_t fill_cycles, expand_cycles, dot_cycles, macs; };
+AtomMatrixProfile atom_matrix_profile();
+// Temporary device diagnostic: prints isolated kernel costs once.
+void atom_kernel_benchmark();
 
 struct AtomFeatures {
     int frames = 0;
@@ -83,6 +110,11 @@ private:
     mutable AtomFirResponse fir_response_{};
     mutable bool fir_response_ready_ = false;
 };
+
+// Optional observer of every matrix input, as "x:<weight name>" with
+// count = rows * input width (calibration for tools/quantize_atom.py).
+using AtomProbe = void (*)(const char* name, const float* x, size_t count, void* user);
+void atom_set_probe(AtomProbe probe, void* user);
 
 // Optional raw dumps selected by INFLECT_DUMP_DIR; little-endian f32/f64/i32.
 // Dumps are written only when INFLECT_DUMP_DIR is set.
