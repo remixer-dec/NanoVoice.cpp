@@ -410,8 +410,9 @@ void atom_matrix_row(const AtomMatrix& w, int o, float* __restrict dst, float* s
     case GGML_TYPE_Q4_0: // [d: f16][16 bytes: values j (low) and j + 16 (high), minus 8]
         // The 16 possible values of a block are computed once; each value is
         // then an integer table load and store. The table is stored as floats
-        // and read as integers: converting each float to its bits went
-        // through the stack.
+        // and read as integers through a union (converting each float to its
+        // bits went through the stack). A may_alias pointer cast instead let
+        // GCC drop the float stores at -O2.
         for (int b = 0; b * 32 < w.in; ++b, row += 18) {
             const float d = half(row);
             // Exactly ggml's (q - 8) * d, without constants: doubling is
@@ -420,9 +421,10 @@ void atom_matrix_row(const AtomMatrix& w, int o, float* __restrict dst, float* s
             // a -0 scale's -0 into +0).
             const float d2 = d + d, d3 = d2 + d, d4 = d2 + d2, d5 = d4 + d, d6 = d3 + d3, d7 = 7.0f * d,
                         d8 = d4 + d4;
-            const float levels[16] = {-d8, -d7, -d6, -d5, -d4, -d3, -d2, -d, 0.0f * d, d, d2, d3, d4, d5, d6, d7};
-            using Bits = uint32_t __attribute__((may_alias)); // float memory moved as integers
-            const auto* table = reinterpret_cast<const Bits*>(levels);
+            const union { float levels[16]; uint32_t table[16]; } u{{-d8, -d7, -d6, -d5, -d4, -d3, -d2, -d, 0.0f * d,
+                                                                   d, d2, d3, d4, d5, d6, d7}};
+            const uint32_t* table = u.table;
+            using Bits = uint32_t __attribute__((may_alias)); // stored into float memory
             auto* out = reinterpret_cast<Bits*>(dst + b * 32);
             const uint8_t* q = row + 2;
             const int end = std::min(32, w.in - b * 32);
