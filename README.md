@@ -1,18 +1,29 @@
-# InflectSanoTTS.cpp
+# NanoVoice
 
-Small C++/GGML runtime for
-[Inflect-Nano TTS v1](https://huggingface.co/owensong/Inflect-Nano-v1),
-[Inflect-Nano TTS v2](https://huggingface.co/owensong/Inflect-Nano-v2/), and
-[Inflect-Micro TTS v2](https://huggingface.co/owensong/Inflect-Micro-v2/)
-pipelines, plus the [sanoTTS](https://github.com/Ampixa/sanoTTS)
-Piperlite architecture.
+Offline text-to-speech for microcontrollers and low-memory inference. NanoVoice
+is a C++/GGML runtime for several compact TTS models, optimized for an ESP32-S3
+with 8 MB of PSRAM and can be built for any platform for CPU inference. Inference
+needs no Python and no network.
 
-This repo contains the runtime, conversion helpers, and parity/debug tooling. CPU inference is supported, including the low-memory ESP32-S3 path.
-Pre-quantized weights are available here:
-[V1-Nano](https://huggingface.co/remixerdec/Inflect-Nano-v1-GGUF),
-[V2-Nano](https://huggingface.co/remixerdec/Inflect-Nano-v2-GGUF),
-[V2-Micro](https://huggingface.co/remixerdec/Inflect-Micro-v2-GGUF), and
-[SanoTTS-GGUF](https://huggingface.co/remixerdec/SanoTTS-GGUF).
+| Model | Languages and voices | Time to speech | RTF | Peak RAM | Download size | License |
+| --- | --- | --- | --- | --- | --- | --- |
+| [Inflect Atom v3](https://huggingface.co/remixerdec/Inflect-Atom-v3-GGUF) | English: x6 | 1.4 s cold, 0.8 s warm | 0.83 | 2.5 MB | 0.64 MB + 8.25 MB lexicon | Apache-2.0 |
+| [Chotu-TTS v0.3](https://huggingface.co/remixerdec/Chotu-TTS-v0.3-GGUF) | English: x8 | 1.6 s warm, 2.1 s cold | 1.15 | 2.4 MB | 0.75 MB + 8.25 MB lexicon | Apache-2.0 |
+| [sanoTTS Piperlite](https://huggingface.co/remixerdec/SanoTTS-GGUF) | English: x4; Vietnamese: x1; Indonesian: x1; Russian: x2 | 3.0 s | N/A | 2.4 MB | 0.34–1.12 MB per voice + lexicon | GPL-3.0 |
+| [Inflect-Nano v1](https://huggingface.co/remixerdec/Inflect-Nano-v1-GGUF) | English | 3.5 s Griffin-Lim<br>15.3 s neural | N/A | 1.3 MB Griffin-Lim<br>4.7 MB neural | 2.9 MB + 2.5 MB dictionary | Apache-2.0 |
+| [Inflect-Nano v2](https://huggingface.co/remixerdec/Inflect-Nano-v2-GGUF) | English | 20.1 s | N/A | 6.4 MB | 2.50 MB + 1.6 MB lexicon | Apache-2.0 |
+| [Inflect-Micro v2](https://huggingface.co/remixerdec/Inflect-Micro-v2-GGUF) | English | N/A | N/A | — | 5.46 MB + 1.6 MB lexicon | Apache-2.0 |
+
+Model links go to the converted GGUF weights. The upstream models are
+[Inflect-Nano v1](https://huggingface.co/owensong/Inflect-Nano-v1),
+[Inflect-Nano v2](https://huggingface.co/owensong/Inflect-Nano-v2/),
+[Inflect-Micro v2](https://huggingface.co/owensong/Inflect-Micro-v2/),
+[Inflect Atom v3](https://huggingface.co/owensong/Inflect-Atom-v3),
+[Chotu-TTS v0.3](https://huggingface.co/KingNish/Chotu-TTS-v0.3) and the
+[sanoTTS](https://github.com/Ampixa/sanoTTS) Piperlite architecture.
+
+This repo contains the runtime, conversion helpers, and parity/debug tooling.
+CPU inference is supported, including the low-memory ESP32-S3 path.
 
 ## Layout
 
@@ -35,7 +46,7 @@ cmake -S . -B build
 cmake --build build -j
 ```
 
-Both CMake and `tools/build.sh` place the CLI binary under `build/<os>-<arch>/inflect-sano`.
+Both CMake and `tools/build.sh` place the CLI binary under `build/<os>-<arch>/nanovoice`.
 
 With the fallback script:
 
@@ -45,7 +56,7 @@ With the fallback script:
 
 ### Low-memory build
 
-For edge devices, compile with `INFLECT_LOW_MEMORY`. This enables flash/file-backed CMU lookup, defers vocoder loading until after acoustic inference, releases acoustic memory before vocoding, and uses smaller vocoder chunks. Low-memory build currently stays under 9MB of RAM during inference on Linux and under 7MB on ESP32's PSRAM. On an ESP32, Inflect-Nano v1 with the Griffin-Lim vocoder takes around 6 seconds from cold start to a spoken single word. Use `INFLECT_MEM_TRACE=1` env. variable to trace memory usage.
+For edge devices, compile with `INFLECT_LOW_MEMORY`. This enables flash/file-backed CMU lookup, defers vocoder loading until after acoustic inference, releases acoustic memory before vocoding, and uses smaller vocoder chunks. Low-memory build currently stays under 9MB of RAM during inference on Linux; ESP32-S3 figures are in the table above. Use `INFLECT_MEM_TRACE=1` env. variable to trace memory usage.
 
 ```bash
 cmake -S . -B build-lowmem -DINFLECT_LOW_MEMORY=ON
@@ -76,7 +87,7 @@ git -C ggml diff --binary > patches/ggml/0001-esp32-low-memory-support.patch
 The CLI expects explicit asset paths:
 
 ```bash
-./build/<os>-<arch>/inflect-sano \
+./build/<os>-<arch>/nanovoice \
   -a /path/to/inflect_acoustic.gguf \
   -v /path/to/inflect_vocoder.gguf \
   -d /path/to/cmudict.bin \
@@ -94,7 +105,7 @@ release's `config.json`. Runtime inference never reads a PyTorch checkpoint or
 configuration JSON.
 
 ```bash
-./build/<os>-<arch>/inflect-sano \
+./build/<os>-<arch>/nanovoice \
   --model-family v2 \
   --v2-model /path/to/inflect_nano_v2_f32.gguf \
   --v2-lexicon /path/to/lexicon.bin \
@@ -116,7 +127,7 @@ output.
 
 ## Sano Piperlite
 
-InflectSano supports the Piperlite graph from
+NanoVoice supports the Piperlite graph from
 [sanoTTS](https://github.com/Ampixa/sanoTTS). This support is for Piperlite;
 the separate Sano Heart/Nano architecture is not part of this runtime.
 
@@ -163,3 +174,37 @@ Griffin-Lim applies only to v1. V1 exposes an 80-bin mel magnitude estimate
 before vocoding; v2 is a VITS model whose expanded latent is consumed directly
 by its learned waveform decoder. The v2 latent is not a mel or STFT magnitude,
 so passing it to Griffin-Lim would not be a valid alternate decoder.
+
+## Inflect Atom v3
+
+Atom has no neural vocoder: a 157K-parameter network predicts pitch and
+spectral envelopes, and DSP renders the audio. It streams audio while it
+synthesizes and reaches faster than realtime on the ESP32-S3.
+
+```bash
+./build/<os>-<arch>/nanovoice \
+  --atom-model /path/to/atom-v3.gguf \
+  --atom-lexicon /path/to/atom-lexicon.alx \
+  --voice james \
+  -t "Hello world." \
+  -o output.wav
+```
+
+## Chotu-TTS v0.3
+
+Chotu-TTS is an 806K-parameter streaming model with eight English voices. A
+weight-tied transformer predicts durations and acoustic features, and a small
+ConvNeXt network drives a pulse-and-noise vocoder, so no neural waveform decoder
+is needed. Output is 24 kHz. The GGUF is converted from the fp32 export and can
+be quantized to as little as 0.43 MB. Chotu shares Atom's phoneme vocabulary and
+lexicon. On the ESP32-S3 it runs at 1.15 RTF, slightly slower than realtime, and
+playback starts before synthesis finishes.
+
+```bash
+./build/<os>-<arch>/nanovoice \
+  --chotu-model /path/to/chotu-v0.3.gguf \
+  --chotu-lexicon /path/to/atom-lexicon.alx \
+  --voice af_heart \
+  -t "Hello world." \
+  -o output.wav
+```
