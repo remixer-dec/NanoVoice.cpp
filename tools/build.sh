@@ -96,6 +96,9 @@ CXX_SOURCES=(
   src/atom_frontend.cpp
   src/atom_dsp.cpp
   src/atom_dsp_fast.cpp
+  src/chotu_cli.cpp
+  src/chotu_model.cpp
+  src/chotu_synthesizer.cpp
   src/synthesizer.cpp
   src/griffin_lim_vocoder.cpp
   src/model_loader.cpp

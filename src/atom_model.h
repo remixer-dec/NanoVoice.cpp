@@ -32,6 +32,8 @@ template<class T,class U> bool operator==(const AtomAllocator<T>&,const AtomAllo
 template<class T,class U> bool operator!=(const AtomAllocator<T>&,const AtomAllocator<U>&) { return false; }
 using AtomFloats = std::vector<float,AtomAllocator<float>>;
 using AtomSamples = std::vector<double,AtomAllocator<double>>;
+// y[rows, out] = x[rows, in] . w[out, in]^T, using esp-dsp dot products on device.
+void atom_float_matrix(const float* x,size_t rows,int in,int out,const AtomFloats& w,float* y);
 
 struct AtomFeatures {
     int frames = 0;

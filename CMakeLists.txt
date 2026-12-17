@@ -57,6 +57,9 @@ set(INFLECT_SOURCES
     src/atom_dsp.cpp
     src/atom_dsp_fast.cpp
     src/atom_dsp_kernels.c
+    src/chotu_model.cpp
+    src/chotu_synthesizer.cpp
+    src/chotu_cli.cpp
     src/synthesizer.cpp
     src/griffin_lim_vocoder.cpp
     src/model_loader.cpp
@@ -111,6 +114,13 @@ if(BUILD_TESTING)
     target_compile_definitions(test-sano-pipeline PRIVATE INFLECT_LOW_MEMORY)
     target_link_libraries(test-sano-pipeline PRIVATE ggml)
     add_test(NAME sano-pipeline COMMAND test-sano-pipeline)
+    add_executable(test-chotu-golden tests/test_chotu_golden.cpp ${INFLECT_SOURCES})
+    target_include_directories(test-chotu-golden PRIVATE src ggml/include)
+    target_link_libraries(test-chotu-golden PRIVATE ggml)
+    if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/golden/chotu-v0.3 AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/models/chotu-v0.3-f32.gguf)
+        add_test(NAME chotu-golden COMMAND test-chotu-golden
+            ${CMAKE_CURRENT_SOURCE_DIR}/models/chotu-v0.3-f32.gguf ${CMAKE_CURRENT_SOURCE_DIR}/golden/chotu-v0.3)
+    endif()
     add_executable(test-v2-frontend
         tests/test_v2_frontend.cpp
         src/v2_frontend.cpp

@@ -32,4 +32,7 @@ private:
     std::vector<uint8_t> spell(std::string_view value) const;
     std::vector<uint8_t> morphology(std::string value,float stress,int future_vowel) const;
 };
+// Returns the sentence starting at `cursor` (ending after .!?; and closing
+// quotes/brackets) and advances `cursor` past it.
+std::string atom_next_sentence(const std::string& text,size_t& cursor);
 } // namespace inflect

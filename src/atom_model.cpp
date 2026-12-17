@@ -318,6 +318,10 @@ template<class T,class A> void dump(const std::string& name, const std::vector<T
 }
 } // namespace
 
+void atom_float_matrix(const float* x,size_t rows,int in,int out,const AtomFloats& w,float* y) {
+    float_matrix(x,rows,in,out,w,y);
+}
+
 namespace {
 struct alignas(16) AllocationHeader { void* base; size_t bytes; };
 std::atomic<size_t> atom_current_bytes{0},atom_peak_bytes{0};

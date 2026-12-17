@@ -385,4 +385,24 @@ AtomFrontendResult AtomFrontend::process(const std::string& text) const {
     std::reverse(result.spelled_words.begin(),result.spelled_words.end());
     return result;
 }
+std::string atom_next_sentence(const std::string& text,size_t& cursor) {
+    // Same punctuation boundary and closing-quote policy as Sano.
+    size_t end=cursor;
+    do {
+        end=text.find_first_of(".!?;",end);
+        if(end==std::string::npos) break;
+        // A decimal point or an internal dotted initial is not a
+        // sentence boundary (3.14, U.S.A.).
+        if(text[end]=='.'&&end+1<text.size()&&std::isalnum(static_cast<unsigned char>(text[end+1]))) ++end;
+        else break;
+    } while(end<text.size());
+    if(end==std::string::npos) end=text.size();
+    else {
+        end=text.find_first_not_of(".!?;\"')]}",end+1);
+        if(end==std::string::npos) end=text.size();
+    }
+    std::string sentence=text.substr(cursor,end-cursor);
+    cursor=end;
+    return sentence;
+}
 } // namespace inflect

@@ -38,23 +38,7 @@ bool AtomSynthesizer::synthesize(const std::string& text,const AtomSynthParams& 
 #if defined(INFLECT_LOW_MEMORY)
             runtime_cooperate();
 #endif
-            // Same punctuation boundary and closing-quote policy as Sano.
-            size_t end=cursor;
-            do {
-                end=text.find_first_of(".!?;",end);
-                if(end==std::string::npos) break;
-                // A decimal point or an internal dotted initial is not a
-                // sentence boundary (3.14, U.S.A.).
-                if(text[end]=='.'&&end+1<text.size()&&std::isalnum(static_cast<unsigned char>(text[end+1]))) ++end;
-                else break;
-            } while(end<text.size());
-            if(end==std::string::npos) end=text.size();
-            else {
-                end=text.find_first_not_of(".!?;\"')]}",end+1);
-                if(end==std::string::npos) end=text.size();
-            }
-            const std::string sentence=text.substr(cursor,end-cursor);
-            cursor=end;
+            const std::string sentence=atom_next_sentence(text,cursor);
             const uint32_t started=runtime_now_ms(),frontend_cycles=runtime_now_cycles();
             auto front=frontend_.process(sentence);
             std::fprintf(stderr,"[AtomStage] sentence=%zu tokens=%zu frontend_ms=%u frontend_cycles=%u\n",

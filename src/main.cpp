@@ -1,6 +1,7 @@
 #include "inflect-nano.h"
 #include "utils.h"
 #include "atom_cli.h"
+#include "chotu_cli.h"
 #include <cstdlib>
 #include <cstdio>
 #include <cctype>
@@ -51,6 +52,10 @@ int main(int argc, char** argv) {
             (std::strcmp(argv[i], "--model-family") == 0 && i + 1 < argc &&
              std::strcmp(argv[i + 1], "atom") == 0))
             return atom_main(argc, argv);
+        if (std::strcmp(argv[i], "--chotu-model") == 0 ||
+            (std::strcmp(argv[i], "--model-family") == 0 && i + 1 < argc &&
+             std::strcmp(argv[i + 1], "chotu") == 0))
+            return chotu_main(argc, argv);
     }
 
     std::string text = "Hello, this is a test of the Inflect Nano text to speech system.";
