@@ -181,7 +181,7 @@ def normalize_config(
         raise ValueError(f"decoder.channels must contain four positive integers, got {channels!r}")
 
     out: dict[str, Any] = {
-        "voice": str(voice_name or manifest.get("voice") or manifest.get("package_name") or "sano-piperlite"),
+        "voice": str(voice_name or manifest.get("voice") or manifest.get("package_name") or "sano"),
         "language": str(require(manifest, "language", "manifest")),
         "sample_rate": int(require(manifest, "sample_rate", "manifest")),
         "duration_length_scale": float(

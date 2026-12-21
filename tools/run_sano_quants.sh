@@ -22,6 +22,8 @@ target_arch="$(uname -m)"
 BIN="${BIN:-$ROOT_DIR/build/$target_os-$target_arch/nanovoice}"
 PYTHON="${PYTHON:-python}"
 CONVERTER="${CONVERTER:-$SCRIPT_DIR/convert_sano.py}"
+QUANTIZER="${QUANTIZER:-$SCRIPT_DIR/quantize_sano.py}"
+CALIBRATE="${CALIBRATE:-$ROOT_DIR/build/quant-calibrate}"
 LEXICON_COMPILER="${LEXICON_COMPILER:-$SCRIPT_DIR/compile-sano-lexicon.py}"
 LEXICON_SOURCE_DIR="${LEXICON_SOURCE_DIR:-$SANO_REF/lexicons}"
 JOBS="${JOBS:-4}"
@@ -79,10 +81,6 @@ convert_quant() {
             # File/UX name is q4_0, converter mode is q4_0_e.
             extra+=(--quantize-front)
             ;;
-        q2_k)
-            extra+=(--quantize-front)
-            extra+=(--quantize-override "*input*.weight=q4_0")
-            ;;
         *)
             echo "unknown quant: $quant_name" >&2
             exit 2
@@ -102,6 +100,21 @@ convert_quant() {
 
     echo "  convert: $quant_name -> $output"
     "$PYTHON" "$CONVERTER" "${args[@]}"
+}
+
+# Q2_K: calibrated from a lossless F32 conversion, see tools/quantize_sano.py.
+quantize_q2k() {
+    local input="$1" manifest="$2" phoneme_config="$3" lexicon="$4" language="$5" output="$6"
+    local work calibration="$SCRIPT_DIR/quant-calibration-$language.txt"
+    [[ -f "$calibration" ]] || calibration="$SCRIPT_DIR/quant-calibration.txt"
+    work="$(mktemp -d)"
+    echo "  convert: q2_k -> $output (calibration $calibration)"
+    "$PYTHON" "$CONVERTER" --input "$input" --config "$manifest" \
+        --phoneme-config "$phoneme_config" --output "$work/f32.gguf" --quantize f32
+    "$CALIBRATE" sano "$work/f32.gguf" "$lexicon" "$calibration" "$work/stats" 2>/dev/null
+    "$PYTHON" "$QUANTIZER" --type q2_k --in "$work/f32.gguf" --out "$output" \
+        --stats "$work/stats" --refine
+    rm -rf "$work"
 }
 
 synthesize_sample() {
@@ -125,6 +138,7 @@ synthesize_sample() {
 require_file "$CONVERTER"
 require_file "$LEXICON_COMPILER"
 require_exec "$BIN"
+require_exec "$CALIBRATE"
 
 for voice in "${VOICES[@]}"; do
     raw_name="$(reference_package_for "$voice")"
@@ -171,9 +185,13 @@ for voice in "${VOICES[@]}"; do
         model="$out_dir/model_${quant_name}.gguf"
         wav="$samples_dir/model_${quant_name}.wav"
 
-        convert_quant \
-            "$quant_name" "$quant_mode" \
-            "$input" "$manifest" "$phoneme_config" "$model"
+        if [[ "$quant_name" == q2_k ]]; then
+            quantize_q2k "$input" "$manifest" "$phoneme_config" "$lexicon" "$language" "$model"
+        else
+            convert_quant \
+                "$quant_name" "$quant_mode" \
+                "$input" "$manifest" "$phoneme_config" "$model"
+        fi
 
         synthesize_sample "$model" "$lexicon" "$text" "$wav"
     done <<'QUANTS'

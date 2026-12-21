@@ -7,10 +7,12 @@ Matrices are block-quantized along their input dimension (convolutions
 when that costs at most a third more storage, or more if the result is still
 smaller than F16. The logical width is recorded as `<family>.pad.<name>`.
 
-Q2_K needs 256-value rows. Narrower matrices are quantized as one flat run of
-256-value blocks (`<family>.flat.<name>` = logical size). Runtimes dequantize
+Q2_K needs 256-value rows. Narrower matrices, and those too narrow to pad for
+the other types, are quantized as one flat run of blocks
+(`<family>.flat.<name>` = logical size). Runtimes dequantize
 at load (ModelLoader::read_f32), so blocks crossing rows are harmless; GGML
-matmul cannot use these.
+matmul cannot use these, so tensors of graphs that run on GGML (whole_rows,
+True or a predicate on the name) get rows padded to 256 like the other types.
 
 With stats (input statistics from build/quant-calibrate), Q4_0/Q2_K matrices
 are quantized with llama.cpp-style importance weights (the input variance per
@@ -30,6 +32,10 @@ BLOCK = {"q8_0": 32, "q4_0": 32, "q2_k": 256}
 BLOCK_BYTES = {"q8_0": 34, "q4_0": 18, "q2_k": 84}
 
 
+def row_bytes(width, kind):
+    return -(-width // BLOCK[kind]) * BLOCK_BYTES[kind]
+
+
 def fits(width, kind):
     # Padding costs at most a third, or the result is still smaller than F16.
     padded = -(-width // BLOCK[kind]) * BLOCK[kind]
@@ -42,10 +48,13 @@ def bias_of(name):
     return head + "bias" + tail if found else None
 
 
-def requantize(source, out, family, label, choose, keep_f32, stats_path=None, refine=False):
+def requantize(source, out, family, label, choose, keep_f32, stats_path=None, refine=False,
+               layout=None, whole_rows=False, correct_bias=True):
     """choose(name, matrix [rows, width]) -> "q8_0" | "q4_0" | "q2_k" | None for
     every tensor of two or more dimensions; tensors left unquantized are F16
-    unless keep_f32(name, array). `label` is stored as <family>.quantization."""
+    unless keep_f32(name, array). layout(name, array) gives the matrix to
+    quantize when it is not array.reshape(rows, -1). correct_bias=False skips
+    the bias correction. `label` is stored as <family>.quantization."""
     import gguf
     import numpy as np
     from convert_v2 import ggml_quantize, pad_last_dimension
@@ -55,15 +64,13 @@ def requantize(source, out, family, label, choose, keep_f32, stats_path=None, re
     architecture = reader.fields["general.architecture"].contents()
     writer = gguf.GGUFWriter(str(out), architecture)
     for field in reader.fields.values():
-        if field.name.startswith(("GGUF.", "general.architecture")):
+        if field.name.startswith(("GGUF.", "general.architecture", f"{family}.quantization",
+                                  f"{family}.calibration")):
             continue
-        value = field.contents()
-        if isinstance(value, list):
-            writer.add_array(field.name, value)
-        elif isinstance(value, str):
-            writer.add_string(field.name, value)
-        else:
-            writer.add_uint32(field.name, int(value))
+        # Keep each value's type (Sano reads float32 and uint64 metadata).
+        array = field.types[0] == gguf.GGUFValueType.ARRAY
+        writer.add_key_value(field.name, field.contents(), field.types[0],
+                             field.types[-1] if array else None)
     writer.add_string(f"{family}.quantization", label)
     raw_types = {"q8_0": gguf.GGMLQuantizationType.Q8_0, "q4_0": gguf.GGMLQuantizationType.Q4_0,
                  "q2_k": gguf.GGMLQuantizationType.Q2_K}
@@ -79,16 +86,17 @@ def requantize(source, out, family, label, choose, keep_f32, stats_path=None, re
     def quantize(name, array, quant):
         # Block layout plus each logical element's index in the block stream.
         rows, width = array.shape
-        if quant == "q2_k" and width % 256:
+        whole = whole_rows(name) if callable(whole_rows) else whole_rows
+        if width % BLOCK[quant] and not whole and (quant == "q2_k" or not fits(width, quant)):
             writer.add_uint32(f"{family}.flat.{name}", array.size)
-            blocks = pad_last_dimension(array.reshape(1, -1), 256).reshape(-1, 256)
+            blocks = pad_last_dimension(array.reshape(1, -1), BLOCK[quant]).reshape(-1, BLOCK[quant])
             positions = np.arange(array.size).reshape(rows, width)
         else:
             blocks = pad_last_dimension(array, BLOCK[quant])
             if blocks.shape[-1] != width:
                 writer.add_uint32(f"{family}.pad.{name}", width)
             positions = np.arange(rows)[:, None] * blocks.shape[-1] + np.arange(width)
-        bias = bias_of(name)
+        bias = bias_of(name) if correct_bias else None
         if name not in stats or quant == "q8_0":
             return ggml_quantize(blocks, quant)
         count, total, products = stats[name]
@@ -111,7 +119,8 @@ def requantize(source, out, family, label, choose, keep_f32, stats_path=None, re
     for name, array in arrays.items():
         if array.ndim < 2:
             continue
-        matrix = array.reshape(array.shape[0], -1)
+        matrix = layout(name, array) if layout else None
+        matrix = array.reshape(array.shape[0], -1) if matrix is None else matrix
         quant = choose(name, matrix)
         if quant:
             encoded[name] = quant, quantize(name, matrix, quant)

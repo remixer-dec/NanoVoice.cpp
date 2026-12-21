@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate an SNL1 or SNL2 Sano Piperlite lexicon without heavy packages.
+"""Validate an SNL1 or SNL2 Sano lexicon without heavy packages.
 
 This checks the on-disk bounds, open-addressing inventory, stored FNV-1a
 hashes, and (when supplied) the voice phoneme-map hash.  It intentionally does

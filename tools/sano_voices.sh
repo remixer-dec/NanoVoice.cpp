@@ -43,10 +43,10 @@ sample_text_for() {
         return
     fi
     case "$1" in
-        en) echo "Hello, this is a Sano Piperlite test." ;;
-        vi) echo "Xin chào, đây là bài kiểm tra Sano Piperlite." ;;
-        id) echo "Halo, ini adalah pengujian Sano Piperlite." ;;
-        ru) echo "Привет, это проверка Sano Piperlite." ;;
+        en) echo "Hello, this is a Sano test." ;;
+        vi) echo "Xin chào, đây là bài kiểm tra Sano." ;;
+        id) echo "Halo, ini adalah pengujian Sano." ;;
+        ru) echo "Привет, это проверка Sano." ;;
         de) echo "Hallo, dies ist ein Test der deutschen Sprache." ;;
         tr) echo "Merhaba, bu Türkçe bir konuşma denemesidir." ;;
         fr) echo "Bonjour, ceci est un test de la voix française." ;;

@@ -31,9 +31,9 @@ from v2_common import sha256_file
 import numpy as np
 
 QUANT_PROFILES = (
-    "f16", "q2_0", "q2_k", "q3_k", "q4_0", "q4_0_e", "q4_1", "q8_0",
+    "f32", "f16", "q2_0", "q2_k", "q3_k", "q4_0", "q4_0_e", "q4_1", "q8_0",
 )
-ARCHITECTURE = "sanotts-piperlite"
+ARCHITECTURE = "sanotts"
 LAYOUT_VERSION = 1
 FRONT_QUANT_LAYERS = (
     "duration.blocks.0.net.0.weight",
@@ -544,6 +544,9 @@ def quantize_tensor(
         elif starts_with_any(name, keep_q8) and is_conv_weight(name, source):
             quant_name = "q8_0"
 
+    if quant_name is None and profile == "f32":
+        # Lossless source for tools/quantize_sano.py and quant-calibrate.
+        return trim_ggml_dimensions(source), gguf.GGMLQuantizationType.F32
     if quant_name is None:
         return (
             trim_ggml_dimensions(source.astype(np.float16)),
@@ -571,14 +574,8 @@ def quantize_tensor(
         else 32
     )
     source = pad_last_dimension(source, block_size)
-    raw_type = {
-        "q2_0": gguf.GGMLQuantizationType.Q2_0,
-        "q2_k": gguf.GGMLQuantizationType.Q2_K,
-        "q3_k": gguf.GGMLQuantizationType.Q3_K,
-        "q4_0": gguf.GGMLQuantizationType.Q4_0,
-        "q4_1": gguf.GGMLQuantizationType.Q4_1,
-        "q8_0": gguf.GGMLQuantizationType.Q8_0,
-    }[quant_name]
+    # By name: gguf releases without Q2_0 still convert the other types.
+    raw_type = gguf.GGMLQuantizationType[quant_name.upper()]
     return trim_ggml_dimensions(ggml_quantize(source, quant_name)), raw_type
 
 
@@ -619,6 +616,7 @@ def add_metadata(
     quantize_front: bool,
     overrides: list[tuple[str, str | None, str]],
 ) -> None:
+    writer.add_string("sanotts.graph", "piperlite")
     writer.add_uint32("sanotts.layout_version", LAYOUT_VERSION)
     writer.add_string("sanotts.voice", config["voice"])
     writer.add_string("sanotts.language", config["language"])

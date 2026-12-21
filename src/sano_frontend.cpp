@@ -200,7 +200,7 @@ SanoFrontend::~SanoFrontend() {
 
 bool SanoFrontend::load_lexicon(
     const std::string& path,
-    const SanoPiperConfig& config
+    const SanoConfig& config
 ) {
     if (file_) {
         std::fclose(file_);
@@ -509,7 +509,7 @@ bool SanoFrontend::lookup(
 
 bool SanoFrontend::spell_ascii_word(
     std::string_view word,
-    const SanoPiperConfig& config,
+    const SanoConfig& config,
     std::vector<uint8_t>& ids
 ) const {
     static constexpr const char* names[] = {
@@ -652,7 +652,7 @@ bool SanoFrontend::pronounce_russian_word(
 
 bool SanoFrontend::pronounce_word(
     std::string_view word,
-    const SanoPiperConfig& config,
+    const SanoConfig& config,
     std::vector<uint8_t>& ids
 ) const {
     ids.clear();
@@ -737,7 +737,7 @@ bool SanoFrontend::pronounce_word(
 
 bool SanoFrontend::spell_word(
     std::string_view word,
-    const SanoPiperConfig& config,
+    const SanoConfig& config,
     std::vector<uint8_t>& ids
 ) const {
     if (config.language == "ru") {
@@ -795,6 +795,9 @@ std::string SanoFrontend::normalize(const std::string& input) const {
     replace_all(text, "،", ",");
     replace_all(text, "؛", ";");
     replace_all(text, "؟", "?");
+    // Spanish opening marks: the closing ? or ! carries the intonation.
+    replace_all(text, "¿", " ");
+    replace_all(text, "¡", " ");
     replace_all(text, "\xE2\x80\x98", "'");
     replace_all(text, "\xE2\x80\x99", "'");
     replace_all(text, "\xE2\x80\x9C", "\"");
@@ -818,9 +821,33 @@ std::string SanoFrontend::normalize(const std::string& input) const {
     return output;
 }
 
+namespace {
+// Piper >= 1.5 merges known vowel pairs ("a" "ɪ" -> "aɪ") into one id, left to
+// right. Lexicons keep the separate phonemes, so one lexicon serves voices
+// with and without clusters.
+void merge_clusters(std::vector<uint8_t>& ids, const SanoConfig& config) {
+    if (config.cluster_count == 0) return;
+    size_t out = 0;
+    for (size_t in = 0; in < ids.size(); ++in) {
+        uint8_t id = ids[in];
+        if (in + 1 < ids.size()) {
+            const uint32_t pair = static_cast<uint32_t>(id) << 16 | static_cast<uint32_t>(ids[in + 1]) << 8;
+            for (int c = 0; c < config.cluster_count; ++c) {
+                if ((config.clusters[c] & 0xFFFF00u) != pair) continue;
+                id = static_cast<uint8_t>(config.clusters[c] & 0xFFu);
+                ++in;
+                break;
+            }
+        }
+        ids[out++] = id;
+    }
+    ids.resize(out);
+}
+} // namespace
+
 SanoFrontendResult SanoFrontend::process(
     const std::string& text,
-    const SanoPiperConfig& config
+    const SanoConfig& config
 ) const {
     SanoFrontendResult result;
     if (!loaded()) return result;
@@ -904,7 +931,10 @@ SanoFrontendResult SanoFrontend::process(
 
     // A partial sentence would produce a successful but misleadingly short WAV.
     if (!result.unpronounceable_words.empty() || result.phoneme_ids.empty()) return result;
-    const size_t framed_size = 3 + result.phoneme_ids.size() * 2;
+    merge_clusters(result.phoneme_ids, config);
+    const bool pad = config.pad_tokens();
+    const size_t framed_size = pad ? 3 + result.phoneme_ids.size() * 2
+                                   : 2 + result.phoneme_ids.size();
     if (framed_size > static_cast<size_t>(config.duration_max_tokens)) {
         std::fprintf(stderr,
                      "[SanoFrontend] token budget exceeded: %zu > %d\n",
@@ -913,13 +943,13 @@ SanoFrontendResult SanoFrontend::process(
     }
 
     result.tokens.reserve(framed_size);
-    result.tokens.push_back(SanoPiperConfig::kBosId);
-    result.tokens.push_back(SanoPiperConfig::kPadId);
+    result.tokens.push_back(SanoConfig::kBosId);
+    if (pad) result.tokens.push_back(SanoConfig::kPadId);
     for (uint8_t id : result.phoneme_ids) {
         result.tokens.push_back(id);
-        result.tokens.push_back(SanoPiperConfig::kPadId);
+        if (pad) result.tokens.push_back(SanoConfig::kPadId);
     }
-    result.tokens.push_back(SanoPiperConfig::kEosId);
+    result.tokens.push_back(SanoConfig::kEosId);
     result.ok = true;
     return result;
 }

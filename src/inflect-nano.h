@@ -192,10 +192,10 @@ class VocoderModel;
 class TextFrontend;
 class ModelLoader;
 class V2Model;
-class SanoPiperModel;
+class SanoModel;
 
 struct SanoSynthParams {
-    // Piperlite applies this as a duration multiplier. Values above 1.0
+    // Sano applies this as a duration multiplier. Values above 1.0
     // produce slower speech, matching the Sano reference API.
     float speaking_rate = 1.0f;
 };
@@ -296,7 +296,7 @@ private:
     std::string v2_model_path_;
     std::unique_ptr<ModelLoader> sano_loader_;
     std::unique_ptr<SanoFrontend> sano_frontend_;
-    std::unique_ptr<SanoPiperModel> sano_model_;
+    std::unique_ptr<SanoModel> sano_model_;
     std::string sano_model_path_;
     int sample_rate_ = 24000;
 };

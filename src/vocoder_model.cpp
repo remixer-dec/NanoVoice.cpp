@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
+#include <deque>
 #include <fstream>
 #include <memory>
 #include <new>
@@ -3618,6 +3619,54 @@ void Q4WeightCache::get(const ggml_tensor* weight, const int8_t*& values, const 
 void profile_reset() { vocode_profile_reset(); }
 void profile_log(uint32_t elapsed_ms) { vocode_profile_log(elapsed_ms); }
 
+namespace {
+struct ProbeSite {
+    std::string name;
+    int kernel, stride, padding, dilation;
+};
+Probe probe_fn = nullptr;
+void* probe_user = nullptr;
+std::deque<ProbeSite> probe_sites; // stable addresses for graph userdata
+
+// Passes the input through and reports the rows in the channel-major tap
+// order of quantized Conv1d weights. At most ~64 rows per call: neighbouring
+// audio-rate frames are near duplicates and the caller's covariance costs
+// in^2 per row. The odd step and moving phase avoid locking to the hop.
+void probe_op(ggml_tensor* dst, int ith, int, void* userdata) {
+    if (ith != 0) return;
+    static int64_t phase = 0;
+    const auto& site = *static_cast<const ProbeSite*>(userdata);
+    const ggml_tensor* x = dst->src[0];
+    const int64_t frames = x->ne[0], channels = x->ne[1], kernel = site.kernel;
+    const int64_t outputs = (frames + 2 * site.padding - site.dilation * (kernel - 1) - 1) / site.stride + 1;
+    const int64_t step = outputs / 64 | 1, first = phase++ % step;
+    std::vector<float> rows;
+    float* out = static_cast<float*>(dst->data);
+    for (int64_t batch = 0; batch < x->ne[2]; ++batch) {
+        auto at = [&](int64_t frame, int64_t channel) {
+            return *reinterpret_cast<const float*>(static_cast<const char*>(x->data) +
+                frame * x->nb[0] + channel * x->nb[1] + batch * x->nb[2]);
+        };
+        for (int64_t c = 0; c < channels; ++c)
+            for (int64_t f = 0; f < frames; ++f) *out++ = at(f, c);
+        rows.clear();
+        for (int64_t t = first; t < outputs; t += step)
+            for (int64_t c = 0; c < channels; ++c)
+                for (int64_t k = 0; k < kernel; ++k) {
+                    const int64_t f = t * site.stride - site.padding + k * site.dilation;
+                    rows.push_back(f >= 0 && f < frames ? at(f, c) : 0.0f);
+                }
+        probe_fn(("x:" + site.name).c_str(), rows.data(), rows.size(), probe_user);
+    }
+}
+} // namespace
+
+void set_probe(Probe probe, void* user) {
+    probe_fn = probe;
+    probe_user = user;
+    if (!probe) probe_sites.clear();
+}
+
 ggml_tensor* conv1d(
     ggml_context* ctx,
     ggml_tensor* weight,
@@ -3654,6 +3703,12 @@ ggml_tensor* conv1d(
     if (input_negative_slope >= 0.0f && !fuse_input) {
         input = ggml_leaky_relu(ctx, input, input_negative_slope, false);
         input_negative_slope = -1.0f;
+    }
+    if (probe_fn && !ggml_is_quantized(weight->type)) {
+        probe_sites.push_back({ggml_get_name(weight), kernel_size, stride, padding, dilation});
+        ggml_tensor* args[] = {input};
+        input = ggml_custom_4d(ctx, GGML_TYPE_F32, input->ne[0], input->ne[1], input->ne[2], 1,
+            args, 1, probe_op, 1, &probe_sites.back());
     }
 #if defined(LOW_MEMORY_DEVICE)
     VocoderConvEpilogue finish = epilogue;

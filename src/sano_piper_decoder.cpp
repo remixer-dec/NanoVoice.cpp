@@ -24,7 +24,7 @@ constexpr int kBankKernels[3] = {3, 5, 7};
 constexpr int kBankDilations1[3] = {1, 2, 3};
 constexpr int kBankDilations2[3] = {2, 6, 12};
 
-int stage_radius(const SanoPiperConfig& config, int stage) {
+int stage_radius(const SanoConfig& config, int stage) {
     int radius = 0;
     for (int branch = 0; branch < 3; ++branch) {
         if (config.branch_enabled(stage, branch)) {
@@ -35,7 +35,7 @@ int stage_radius(const SanoPiperConfig& config, int stage) {
     return radius;
 }
 
-int post_radius(const SanoPiperConfig& config) {
+int post_radius(const SanoConfig& config) {
     int radius = config.decoder_post_kernel / 2;
     if (config.post_filter_channels > 0) {
         radius += config.post_filter_kernel - 1;
@@ -59,7 +59,7 @@ struct DecoderGeometry {
     std::array<int, 5> halo{};
     std::array<int, 5> channels;
 
-    explicit DecoderGeometry(const SanoPiperConfig& config)
+    explicit DecoderGeometry(const SanoConfig& config)
         : channels{{config.decoder_channels[0], config.decoder_channels[1],
                     config.decoder_channels[2], config.decoder_channels[3], 1}} {
         for (int stage = 0; stage < 3; ++stage)
@@ -123,7 +123,7 @@ size_t decoder_activation_budget(int frames) {
     }
     const unsigned percent = std::max(1u, std::min(100u, runtime.sano_decoder_memory_percent));
     const uint64_t audio_bytes = static_cast<uint64_t>(frames) *
-        SanoPiperConfig::kHopLength * sizeof(float);
+        SanoConfig::kHopLength * sizeof(float);
     // Existing latent/model allocations are already absent from free_bytes.
     // Allow for retained mono audio and its eventual public-vector copy as
     // well as the graph/cache workspace that is allocated during decoding.
@@ -245,7 +245,7 @@ SanoGraphOutput execute_stage(
 ggml_tensor* build_residual_bank(
     ggml_context* ctx,
     ModelLoader& loader,
-    const SanoPiperConfig& config,
+    const SanoConfig& config,
     int stage,
     ggml_tensor* input,
     std::vector<VocoderQuantConv1dOpData>& conv_ops
@@ -303,7 +303,7 @@ ggml_tensor* build_residual_bank(
 ggml_tensor* build_post_filter(
     ggml_context* ctx,
     ModelLoader& loader,
-    const SanoPiperConfig& config,
+    const SanoConfig& config,
     ggml_tensor* audio,
     std::vector<VocoderQuantConv1dOpData>& conv_ops
 ) {
@@ -561,7 +561,7 @@ std::vector<float> SanoPiperDecoder::decode(
     bool tiled
 ) {
     if (frames <= 0 || frames > std::numeric_limits<int>::max() /
-                                   SanoPiperConfig::kHopLength ||
+                                   SanoConfig::kHopLength ||
         latent.size() != static_cast<size_t>(frames) *
                              config_.acoustic_out_channels) {
         return {};
@@ -583,7 +583,7 @@ std::vector<float> SanoPiperDecoder::decode(
             "stage_pair_bytes=%llu progressive_crop=1\n",
             frames, core, geometry.halo[0] + config_.decoder_pre_kernel / 2,
             static_cast<unsigned long long>(geometry.stage_pair_bytes(core)));
-        if (!audio.allocate(static_cast<size_t>(frames) * SanoPiperConfig::kHopLength))
+        if (!audio.allocate(static_cast<size_t>(frames) * SanoConfig::kHopLength))
             return {};
         for (int start = 0; start < frames;) {
             runtime_cooperate();
@@ -603,9 +603,9 @@ std::vector<float> SanoPiperDecoder::decode(
                 continue;
             }
             window.copy_to(
-                audio.data() + static_cast<size_t>(start) * SanoPiperConfig::kHopLength,
+                audio.data() + static_cast<size_t>(start) * SanoConfig::kHopLength,
                 0,
-                static_cast<size_t>(end - start) * SanoPiperConfig::kHopLength);
+                static_cast<size_t>(end - start) * SanoConfig::kHopLength);
             start = end;
             std::fprintf(stderr, "[SanoProgress] decoder.window frames=%d/%d elapsed_ms=%u\n",
                 start, frames, static_cast<unsigned>(runtime_now_ms() - started));
@@ -739,11 +739,11 @@ SanoBuffer SanoPiperDecoder::decode_window(
     graph_state.clear();
     loader.release_selected();
     if (value.size() != static_cast<size_t>(frames) *
-                            SanoPiperConfig::kHopLength) {
+                            SanoConfig::kHopLength) {
         std::fprintf(stderr,
                      "[SanoDecoder] output length mismatch: got=%zu expected=%zu\n",
                      value.size(),
-                     static_cast<size_t>(frames) * SanoPiperConfig::kHopLength);
+                     static_cast<size_t>(frames) * SanoConfig::kHopLength);
         return {};
     }
     return value;

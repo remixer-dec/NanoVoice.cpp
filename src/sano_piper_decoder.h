@@ -14,9 +14,9 @@ class SanoChunkReuse;
 class SanoPiperDecoder {
 public:
     SanoPiperDecoder() = default;
-    explicit SanoPiperDecoder(const SanoPiperConfig& config) : config_(config) {}
+    explicit SanoPiperDecoder(const SanoConfig& config) : config_(config) {}
 
-    void configure(const SanoPiperConfig& config) { config_ = config; }
+    void configure(const SanoConfig& config) { config_ = config; }
 
     std::vector<float> decode(
         ModelLoader& loader,
@@ -26,7 +26,7 @@ public:
         bool tiled = true); // false is the host full-graph comparison path
 
 private:
-    SanoPiperConfig config_;
+    SanoConfig config_;
     // Emit only the requested latent-frame core. Each stage retains the
     // context needed by the next stage, then discards the rest immediately.
     SanoBuffer decode_window(

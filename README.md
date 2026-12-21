@@ -9,7 +9,7 @@ needs no Python and no network.
 | --- | --- | --- | --- | --- | --- | --- |
 | [Inflect Atom v3](https://huggingface.co/remixerdec/Inflect-Atom-v3-GGUF) | English: x6 | 1.4 s cold, 0.8 s warm | 0.72 | 2.5 MB | 0.64 MB + 8.25 MB lexicon | Apache-2.0 |
 | [Chotu-TTS v0.3](https://huggingface.co/remixerdec/Chotu-TTS-v0.3-GGUF) | English: x8 | 1.2 s warm, 1.7 s cold | 0.92–1.10<br>depending on voice | 2.4 MB | 0.75 MB + 8.25 MB lexicon | Apache-2.0 |
-| [sanoTTS Piperlite](https://huggingface.co/remixerdec/SanoTTS-GGUF) | English: x4; Vietnamese: x1; Indonesian: x1; Russian: x2 | 3.0 s | N/A | 2.4 MB | 0.34–1.12 MB per voice + lexicon | GPL-3.0 |
+| [sanoTTS Piperlite](https://huggingface.co/remixerdec/SanoTTS-GGUF) | English: x5; Vietnamese: x1; Indonesian: x1; Russian: x3; Spanish: x1 | 3.0 s | N/A | 2.4 MB | 0.34–1.12 MB per voice + lexicon | GPL-3.0 |
 | [Inflect-Nano v1](https://huggingface.co/remixerdec/Inflect-Nano-v1-GGUF) | English | 3.5 s Griffin-Lim<br>15.3 s neural | N/A | 1.3 MB Griffin-Lim<br>4.7 MB neural | 2.9 MB + 2.5 MB dictionary | Apache-2.0 |
 | [Inflect-Nano v2](https://huggingface.co/remixerdec/Inflect-Nano-v2-GGUF) | English | 20.1 s | N/A | 6.4 MB | 2.50 MB + 1.6 MB lexicon | Apache-2.0 |
 | [Inflect-Micro v2](https://huggingface.co/remixerdec/Inflect-Micro-v2-GGUF) | English | N/A | N/A | — | 5.46 MB + 1.6 MB lexicon | Apache-2.0 |
@@ -20,7 +20,7 @@ Model links go to the converted GGUF weights. The upstream models are
 [Inflect-Micro v2](https://huggingface.co/owensong/Inflect-Micro-v2/),
 [Inflect Atom v3](https://huggingface.co/owensong/Inflect-Atom-v3),
 [Chotu-TTS v0.3](https://huggingface.co/KingNish/Chotu-TTS-v0.3) and the
-[sanoTTS](https://github.com/Ampixa/sanoTTS) Piperlite architecture.
+[sanoTTS](https://github.com/Ampixa/sanoTTS) Piperlite, nano and tiny voices.
 
 This repo contains the runtime, conversion helpers, and parity/debug tooling.
 CPU inference is supported, including the low-memory ESP32-S3 path.
@@ -36,6 +36,8 @@ tools/compile_cmudict.py         Inflect v1: cmudict.rep to cmudict.bin
 tools/convert_v2.py              Inflect v2: checkpoint to GGUF, quantization
 tools/compile-v2-lexicon.py      Inflect v2: eSpeak lexicon to lexicon.bin
 tools/convert_sano.py            Sano: canonical Piperlite GGUF conversion
+tools/convert_sano_dsp.py        Sano: nano and tiny voice package conversion
+tools/quantize_sano.py           Sano: calibrated Q2_K, and nano/tiny Q8_0/Q4_0, from the F32 GGUF
 tools/compile-sano-lexicon.py    Sano: Piper phoneme lexicon
 tools/convert_atom.py            Inflect Atom: export to lossless F32 GGUF
 tools/quantize_atom.py           Inflect Atom: Q4_0 and Q2_K from the F32 GGUF
@@ -102,6 +104,14 @@ The CLI expects explicit asset paths:
   -o output.wav
 ```
 
+`--model DIR [--voice NAME]` instead finds the model in a directory, the same
+way the device walks `/sdcard/tts`: every `.gguf` in it or up to three folders
+below is recognized by its architecture and paired with the nearest lexicon
+of its kind (`.snl`, `.alx`, or a `.bin` by its magic) and, for v1, the nearest
+vocoder. A model is named after its folder when it is the only one there,
+otherwise after its file. `--voice` picks a model by that name, or names an
+Atom or Chotu speaker; without it the first model found is used.
+
 ## Inflect Nano v2
 
 V2 uses one unified `inflect-v2` GGUF plus a flash-backed `IVL2` lexicon.
@@ -132,26 +142,52 @@ comma-separated list of unblanked token IDs. The runtime inserts blank token
 `0` between them, which is useful for testing exact pronunciations or frontend
 output.
 
-## Sano Piperlite
+## Sano
 
-NanoVoice supports the Piperlite graph from
-[sanoTTS](https://github.com/Ampixa/sanoTTS). This support is for Piperlite;
-the separate Sano Heart/Nano architecture is not part of this runtime.
+NanoVoice runs three [sanoTTS](https://github.com/Ampixa/sanoTTS) graphs under
+one `sanotts` model family; the GGUF's `sanotts.graph` key picks the runtime:
 
-Conversion and lexicon generation run on the host. The converter needs Python,
+- `piperlite`: duration and acoustic front with a neural decoder.
+- `nano`: the same front predicting mel frames, then a small network that
+  drives a harmonic-plus-noise synthesizer (e.g. `ru-irina-nano`).
+- `tiny`: one small network from phonemes to synthesizer controls
+  (e.g. `en-hfc-26k`).
+
+Conversion and lexicon generation run on the host. The converters need Python,
 NumPy, and the `gguf` package. Lexicon generation also needs the host eSpeak
-and phonemizer dependencies used by sanoTTS.
+and phonemizer dependencies used by sanoTTS. All graphs share the lexicon
+format.
 
-Convert the canonical Sano Piperlite GGUF and compile its runtime lexicon:
+Convert a canonical Piperlite GGUF, or a nano/tiny voice package (the
+directory holding `meta.json`), and compile its runtime lexicon:
 
 ```bash
 python tools/convert_sano.py \
   --input /path/to/canonical-sano-piperlite.gguf \
   --config /path/to/manifest.json \
   --phoneme-config /path/to/piper-phoneme-config.json \
-  --output /path/to/sano_piperlite.gguf \
+  --output /path/to/sano-amy.gguf \
   --quantize q4_0_e
 
+python tools/convert_sano_dsp.py \
+  --package /path/to/ru-irina-nano \
+  --output /path/to/sano-ru-irina-nano-f32.gguf
+python tools/quantize_sano.py --type q8_0 \
+  --in /path/to/sano-ru-irina-nano-f32.gguf \
+  --out /path/to/sano-ru-irina-nano-q8_0.gguf
+```
+
+Q2_K (any graph, Piperlite via `convert_sano.py --quantize f32`) and the
+nano/tiny Q4_0 are calibrated on text in the voice's language:
+
+```bash
+build/quant-calibrate sano /path/to/sano-amy-f32.gguf /path/to/sano_lexicon.snl \
+  tools/quant-calibration.txt amy.stats
+python tools/quantize_sano.py --type q2_k --stats amy.stats --refine \
+  --in /path/to/sano-amy-f32.gguf --out /path/to/sano-amy-q2_k.gguf
+```
+
+```bash
 python tools/compile-sano-lexicon.py \
   --phoneme-config /path/to/piper-phoneme-config.json \
   --cmudict /path/to/cmudict.bin \
@@ -162,8 +198,7 @@ python tools/compile-sano-lexicon.py \
 Use the existing build and run instructions above with these Sano-specific
 options:
 
-- `--model-family sano`: select the Sano Piperlite runtime
-- `--model /path/to/sano_piperlite.gguf`: load the converted model
+- `--model /path/to/sano-amy.gguf`: load the converted model
 - `--lexicon /path/to/sano_lexicon.snl`: load the compiled lexicon
 - `--speaking-rate 1.0`: set the Sano speaking rate
 

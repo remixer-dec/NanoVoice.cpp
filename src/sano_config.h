@@ -10,13 +10,30 @@
 
 namespace inflect {
 
-struct SanoPiperConfig {
+inline int32_t sano_round_half_even(float value) {
+    const float lower = std::floor(value);
+    const float fraction = value - lower;
+    if (fraction < 0.5f) return static_cast<int32_t>(lower);
+    if (fraction > 0.5f) return static_cast<int32_t>(lower + 1.0f);
+    const int32_t lower_int = static_cast<int32_t>(lower);
+    return (lower_int & 1) == 0 ? lower_int : lower_int + 1;
+}
+
+// Sano voices share the text frontend and metadata; the graph selects how
+// phoneme ids become audio. Piperlite: duration and acoustic front, neural
+// decoder. Nano: the same front (local features, mel output), then a
+// harmonic-plus-noise control network and synthesizer. Tiny: one network
+// predicts durations and synth controls from the ids.
+enum class SanoGraph { Piperlite, Nano, Tiny };
+
+struct SanoConfig {
     static constexpr int32_t kPadId = 0;
     static constexpr int32_t kBosId = 1;
     static constexpr int32_t kEosId = 2;
     static constexpr int32_t kSchwaFallbackId = 59;
     static constexpr int32_t kHopLength = 256;
 
+    SanoGraph graph = SanoGraph::Piperlite;
     std::string voice;
     std::string language;
     std::string espeak_voice;
@@ -39,6 +56,8 @@ struct SanoPiperConfig {
     int32_t acoustic_depth = 0;
     int32_t acoustic_kernel = 5;
     int32_t acoustic_out_channels = 0;
+    // Nano fronts were trained without utterance-wide position features.
+    bool local_features = false;
 
     std::array<int32_t, 4> decoder_channels{{0, 0, 0, 0}};
     std::array<int32_t, 3> decoder_up_kernels{{16, 16, 8}};
@@ -70,6 +89,15 @@ struct SanoPiperConfig {
     int32_t semicolon_id = -1;
     int32_t question_id = -1;
     int32_t quote_id = -1;
+
+    // Piper >= 1.5 vowel clusters, (first << 16) | (second << 8) | merged id.
+    std::array<uint32_t, 8> clusters{};
+    int32_t cluster_count = 0;
+
+    // Piperlite frames ids as [BOS, PAD, (id, PAD)*, EOS]; nano and tiny
+    // voices as [BOS, id*, EOS].
+    bool pad_tokens() const { return graph == SanoGraph::Piperlite; }
+    bool has_front() const { return graph != SanoGraph::Tiny; }
 
     int32_t punctuation_id(char value) const {
         switch (value) {
@@ -109,12 +137,20 @@ struct SanoPiperConfig {
     bool load(const ModelLoader& loader) {
         const std::string architecture =
             loader.get_string("general.architecture", "");
-        if (architecture != "sanotts-piperlite") {
+        // Files converted before the graph key name the architecture
+        // "sanotts-piperlite".
+        const std::string graph_name = architecture == "sanotts-piperlite" ? "piperlite"
+            : architecture == "sanotts" ? loader.get_string("sanotts.graph", "") : "";
+        if (graph_name == "piperlite") graph = SanoGraph::Piperlite;
+        else if (graph_name == "nano") graph = SanoGraph::Nano;
+        else if (graph_name == "tiny") graph = SanoGraph::Tiny;
+        else {
             std::fprintf(stderr,
-                         "[SanoConfig] incompatible architecture: %s\n",
-                         architecture.c_str());
+                         "[SanoConfig] incompatible architecture: %s graph=%s\n",
+                         architecture.c_str(), graph_name.c_str());
             return false;
         }
+        local_features = graph == SanoGraph::Nano;
         const int32_t layout_version =
             loader.get_i32("sanotts.layout_version", 0);
         if (layout_version != 1) {
@@ -198,6 +234,14 @@ struct SanoPiperConfig {
             loader.get_i32("sanotts.frontend.punc.semicolon", -1);
         question_id = loader.get_i32("sanotts.frontend.punc.question", -1);
         quote_id = loader.get_i32("sanotts.frontend.punc.quote", -1);
+        cluster_count = loader.get_i32("sanotts.frontend.cluster_count", 0);
+        if (cluster_count < 0 || cluster_count > static_cast<int32_t>(clusters.size())) {
+            std::fprintf(stderr, "[SanoConfig] too many vowel clusters: %d\n", cluster_count);
+            return false;
+        }
+        for (int index = 0; index < cluster_count; ++index)
+            clusters[index] = static_cast<uint32_t>(
+                loader.get_i32("sanotts.frontend.cluster" + std::to_string(index), 0));
 
         return validate();
     }
@@ -205,20 +249,25 @@ struct SanoPiperConfig {
     bool validate() const {
         if (sample_rate <= 0 || hop_length != kHopLength ||
             !(duration_length_scale > 0.0f) || !std::isfinite(duration_length_scale) ||
-            duration_vocab <= 0 || duration_hidden <= 0 || duration_depth <= 0 ||
-            duration_kernel <= 0 || (duration_kernel & 1) == 0 ||
-            duration_max_tokens <= 0 || duration_max_duration <= 0 ||
-            acoustic_vocab <= 0 || acoustic_hidden <= 0 ||
-            acoustic_token_depth <= 0 || acoustic_depth <= 0 ||
-            acoustic_kernel <= 0 || (acoustic_kernel & 1) == 0 ||
-            acoustic_out_channels <= 0) {
-            std::fprintf(stderr, "[SanoConfig] invalid piperlite front geometry\n");
+            duration_vocab <= 0 || duration_max_tokens <= 0) {
+            std::fprintf(stderr, "[SanoConfig] invalid audio or token geometry\n");
             return false;
         }
         if (frontend_hash.size() != 64 || voice.empty() || language.empty()) {
             std::fprintf(stderr, "[SanoConfig] invalid frontend metadata\n");
             return false;
         }
+        if (!has_front()) return true;
+        if (duration_hidden <= 0 || duration_depth <= 0 ||
+            duration_kernel <= 0 || (duration_kernel & 1) == 0 ||
+            duration_max_duration <= 0 || acoustic_vocab <= 0 || acoustic_hidden <= 0 ||
+            acoustic_token_depth <= 0 || acoustic_depth <= 0 ||
+            acoustic_kernel <= 0 || (acoustic_kernel & 1) == 0 ||
+            acoustic_out_channels <= 0) {
+            std::fprintf(stderr, "[SanoConfig] invalid front geometry\n");
+            return false;
+        }
+        if (graph != SanoGraph::Piperlite) return true;
         for (int32_t channel : decoder_channels) {
             if (channel <= 0) {
                 std::fprintf(stderr, "[SanoConfig] invalid decoder channels\n");

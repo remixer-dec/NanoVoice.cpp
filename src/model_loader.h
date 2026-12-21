@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace inflect {
@@ -39,6 +40,16 @@ public:
     // Q2_K blocks across rows ("<family>.flat.<name>" = logical size).
     template<class Vector> void read_f32(const std::string& name, const std::string& family, Vector& out) const;
 
+    // Rebuild a tensor stored as a flat run of blocks as `rows` rows of `type`
+    // (each padded to whole blocks) whenever it is selected, so GGML can
+    // multiply it. Call after open() and before selecting it.
+    bool unpack_rows(const std::string& name, int64_t count, int64_t rows, ggml_type type);
+
+    // Frees the GGUF metadata (key/value store and tensor catalog) once the
+    // model is configured; metadata reads then return their defaults.
+    // Tensors stay selectable.
+    void drop_metadata();
+
     // ── Metadata access ────────────────────────────────────────────
     int32_t     get_i32(const std::string& key, int32_t default_val = 0) const;
     float       get_f32(const std::string& key, float default_val = 0.0f) const;
@@ -62,6 +73,16 @@ private:
     std::FILE*            file_   = nullptr;
     std::string           path_;
     std::vector<ggml_tensor*> selected_tensors_;
+    // File order, with absolute file offsets: all select() needs from the GGUF.
+    std::vector<std::pair<ggml_tensor*, size_t>> tensors_;
+    struct Unpacked {
+        ggml_type type;     // as stored in the file
+        size_t bytes;       // in the file
+        int64_t count;      // logical values
+    };
+    std::vector<std::pair<const ggml_tensor*, Unpacked>> unpacked_;
+    const Unpacked* unpacked(const ggml_tensor* tensor) const;
+    bool read_unpacked(ggml_tensor* tensor, const Unpacked& packed);
     bool cached_weights_ = false;
 };
 

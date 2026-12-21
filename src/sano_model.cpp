@@ -1,6 +1,7 @@
-#include "sano_piper_model.h"
+#include "sano_model.h"
 
 #include "memory_trace.h"
+#include "parallel.h"
 #include "vocoder_model.h"
 
 #include "../ggml/include/ggml-alloc.h"
@@ -30,12 +31,21 @@ struct EmbeddingCache {
     const ggml_tensor* tensor = nullptr;
     std::vector<uint8_t> bytes;
     const char* base = nullptr;
+    // Quantized tables: the row last read, dequantized.
+    ggml_to_float_t to_float = nullptr;
+    mutable std::vector<float> row_values;
+    mutable int cached_row = -1;
 
     bool load(const ggml_tensor* value, int hidden, int vocab) {
         tensor = value;
-        if (!tensor || ggml_is_quantized(tensor->type) ||
-            (tensor->type != GGML_TYPE_F16 && tensor->type != GGML_TYPE_F32) ||
-            tensor->ne[0] < hidden || tensor->ne[1] < vocab) {
+        if (!tensor || tensor->ne[0] < hidden || tensor->ne[1] < vocab) {
+            return false;
+        }
+        if (ggml_is_quantized(tensor->type)) {
+            to_float = ggml_get_type_traits(tensor->type)->to_float;
+            if (!to_float) return false;
+            row_values.resize(static_cast<size_t>(tensor->ne[0]));
+        } else if (tensor->type != GGML_TYPE_F16 && tensor->type != GGML_TYPE_F32) {
             return false;
         }
         if (tensor->buffer && ggml_backend_buffer_is_host(tensor->buffer)) {
@@ -49,6 +59,14 @@ struct EmbeddingCache {
     }
 
     float at(int row, int column) const {
+        if (to_float) {
+            if (row != cached_row) {
+                to_float(base + static_cast<size_t>(row) * tensor->nb[1],
+                         row_values.data(), tensor->ne[0]);
+                cached_row = row;
+            }
+            return row_values[static_cast<size_t>(column)];
+        }
         const char* ptr = base + static_cast<size_t>(row) * tensor->nb[1] +
                           static_cast<size_t>(column) * tensor->nb[0];
         if (tensor->type == GGML_TYPE_F32) {
@@ -100,9 +118,17 @@ void linspace01(float* output, int count) {
     }
 }
 
-ggml_context* new_front_context(size_t bytes = 192 * 1024) {
+// Graph nodes of a front stage with `depth` residual blocks. Measured up to 16
+// per block plus 15 (kristin's frame stage: 95 nodes at depth 5, Q2_K); half
+// as much again covers the other weight types' paths and calibration probes.
+size_t front_nodes(int depth) {
+    return 32 + 24 * static_cast<size_t>(std::max(depth, 0));
+}
+
+// Tensor and graph objects only (no_alloc): about one tensor per node.
+ggml_context* new_front_context(size_t nodes) {
     struct ggml_init_params params = {
-        .mem_size = bytes,
+        .mem_size = ggml_graph_overhead_custom(nodes, false) + nodes * ggml_tensor_overhead(),
         .mem_buffer = nullptr,
         .no_alloc = true,
     };
@@ -279,7 +305,7 @@ std::vector<float> read_output(
 
 std::vector<float> run_duration_logits(
     ModelLoader& loader,
-    const SanoPiperConfig& config,
+    const SanoConfig& config,
     const std::vector<int32_t>& tokens,
     ggml_backend_t backend
 ) {
@@ -292,7 +318,8 @@ std::vector<float> run_duration_logits(
         return {};
     }
 
-    ggml_context* ctx = new_front_context();
+    const size_t nodes = front_nodes(config.duration_depth);
+    ggml_context* ctx = new_front_context(nodes);
     if (!ctx) return {};
     std::vector<VocoderQuantConv1dOpData> conv_ops;
     conv_ops.reserve(static_cast<size_t>(config.duration_depth) * 2 + 2);
@@ -309,7 +336,7 @@ std::vector<float> run_duration_logits(
         return {};
     }
     ggml_set_output(output);
-    ggml_cgraph* graph = ggml_new_graph_custom(ctx, 512, false);
+    ggml_cgraph* graph = ggml_new_graph_custom(ctx, nodes, false);
     ggml_build_forward_expand(graph, output);
     ggml_gallocr_t allocator = nullptr;
     if (!allocate_graph(ctx, graph, backend, allocator, "sano.duration")) {
@@ -325,9 +352,11 @@ std::vector<float> run_duration_logits(
         }
         set_channel(input, channel, row.data(), count);
     }
-    linspace01(row.data(), count);
+    // Local-feature (nano) fronts were trained with zero positions and hint.
+    if (config.local_features) std::fill(row.begin(), row.end(), 0.0f);
+    else linspace01(row.data(), count);
     set_channel(input, hidden, row.data(), count);
-    const float hint =
+    const float hint = config.local_features ? 0.0f :
         ::log1pf(static_cast<float>(count)) /
         static_cast<float>(::log1p(static_cast<double>(config.duration_max_tokens)));
     std::fill(row.begin(), row.end(), hint);
@@ -343,7 +372,7 @@ std::vector<float> run_duration_logits(
 
 std::vector<float> run_token_context(
     ModelLoader& loader,
-    const SanoPiperConfig& config,
+    const SanoConfig& config,
     const std::vector<int32_t>& tokens,
     const std::vector<int32_t>& durations,
     ggml_backend_t backend
@@ -358,7 +387,8 @@ std::vector<float> run_token_context(
         return {};
     }
 
-    ggml_context* ctx = new_front_context();
+    const size_t nodes = front_nodes(config.acoustic_token_depth);
+    ggml_context* ctx = new_front_context(nodes);
     if (!ctx) return {};
     std::vector<VocoderQuantConv1dOpData> conv_ops;
     conv_ops.reserve(static_cast<size_t>(config.acoustic_token_depth) * 2 + 1);
@@ -375,7 +405,7 @@ std::vector<float> run_token_context(
         return {};
     }
     ggml_set_output(output);
-    ggml_cgraph* graph = ggml_new_graph_custom(ctx, 512, false);
+    ggml_cgraph* graph = ggml_new_graph_custom(ctx, nodes, false);
     ggml_build_forward_expand(graph, output);
     ggml_gallocr_t allocator = nullptr;
     if (!allocate_graph(ctx, graph, backend, allocator, "sano.acoustic.token")) {
@@ -391,11 +421,13 @@ std::vector<float> run_token_context(
         }
         set_channel(input, channel, row.data(), count);
     }
-    linspace01(row.data(), count);
+    if (config.local_features) std::fill(row.begin(), row.end(), 0.0f);
+    else linspace01(row.data(), count);
     set_channel(input, hidden, row.data(), count);
-    int32_t max_duration = 1;
+    // Local fronts normalize by the fixed maximum, not this utterance's.
+    int32_t max_duration = config.local_features ? config.duration_max_duration : 1;
     for (int32_t duration : durations) {
-        max_duration = std::max(max_duration, duration);
+        if (!config.local_features) max_duration = std::max(max_duration, duration);
     }
     const float log_max = ::log1pf(static_cast<float>(max_duration));
     for (int index = 0; index < count; ++index) {
@@ -411,7 +443,7 @@ std::vector<float> run_token_context(
 
 std::vector<float> run_frame_stage(
     ModelLoader& loader,
-    const SanoPiperConfig& config,
+    const SanoConfig& config,
     std::vector<float>& token_context,
     const std::vector<int32_t>& durations,
     int frames,
@@ -425,7 +457,8 @@ std::vector<float> run_frame_stage(
         return {};
     }
 
-    ggml_context* ctx = new_front_context(256 * 1024);
+    const size_t nodes = front_nodes(config.acoustic_depth);
+    ggml_context* ctx = new_front_context(nodes);
     if (!ctx) return {};
     std::vector<VocoderQuantConv1dOpData> conv_ops;
     conv_ops.reserve(static_cast<size_t>(config.acoustic_depth) * 2 + 2);
@@ -442,7 +475,7 @@ std::vector<float> run_frame_stage(
         return {};
     }
     ggml_set_output(output);
-    ggml_cgraph* graph = ggml_new_graph_custom(ctx, 768, false);
+    ggml_cgraph* graph = ggml_new_graph_custom(ctx, nodes, false);
     ggml_build_forward_expand(graph, output);
     ggml_gallocr_t allocator = nullptr;
     if (!allocate_graph(ctx, graph, backend, allocator, "sano.acoustic.frame")) {
@@ -461,12 +494,13 @@ std::vector<float> run_frame_stage(
         }
         set_channel(input, channel, row.data(), frames);
     }
-    linspace01(row.data(), frames);
+    if (config.local_features) std::fill(row.begin(), row.end(), 0.0f);
+    else linspace01(row.data(), frames);
     set_channel(input, hidden, row.data(), frames);
 
     int position = 0;
     const int token_denominator = token_count > 1 ? token_count - 1 : 1;
-    for (int token = 0; token < token_count; ++token) {
+    for (int token = 0; token < token_count && !config.local_features; ++token) {
         const float token_position = static_cast<float>(
             static_cast<double>(token) / static_cast<double>(token_denominator));
         std::fill_n(row.data() + position, durations[token], token_position);
@@ -502,13 +536,25 @@ std::vector<float> run_frame_stage(
 
 } // namespace
 
-bool SanoPiperModel::configure(ModelLoader& loader) {
+bool SanoModel::configure(ModelLoader& loader) {
     if (!config_.load(loader)) return false;
-    decoder_.configure(config_);
+    // Front convolutions stored as flat Q2_K runs (narrow rows, see
+    // tools/quantize_sano.py) run on GGML as Q4_0 rows.
+    for (const std::string& name : loader.tensor_names()) {
+        const std::string flat = "sanotts.flat." + name;
+        if ((name.rfind("duration.", 0) && name.rfind("acoustic.", 0)) || !loader.has_key(flat)) continue;
+        const std::string root = name.substr(0, name.rfind('.'));
+        const ggml_tensor* bias = ggml_get_tensor(loader.ctx(), (root + ".bias").c_str());
+        if (!bias || !loader.unpack_rows(name, loader.get_i32(flat), ggml_nelements(bias), GGML_TYPE_Q4_0)) {
+            return false;
+        }
+    }
+    if (config_.graph == SanoGraph::Piperlite) decoder_.configure(config_);
+    else if (!dsp_.load(loader, config_)) return false;
     return true;
 }
 
-std::vector<int32_t> SanoPiperModel::predict_durations(
+std::vector<int32_t> SanoModel::predict_durations(
     ModelLoader& loader,
     const std::vector<int32_t>& token_ids,
     float speaking_rate,
@@ -544,13 +590,13 @@ std::vector<int32_t> SanoPiperModel::predict_durations(
     return durations;
 }
 
-SanoPiperFrontOutput SanoPiperModel::predict_latent(
+SanoFrontOutput SanoModel::predict_latent(
     ModelLoader& loader,
     const std::vector<int32_t>& token_ids,
     const std::vector<int32_t>& durations,
     ggml_backend_t backend
 ) const {
-    SanoPiperFrontOutput output;
+    SanoFrontOutput output;
     if (token_ids.empty() || durations.size() != token_ids.size()) return output;
     int64_t frames64 = 0;
     for (int32_t duration : durations) {
@@ -586,33 +632,52 @@ SanoPiperFrontOutput SanoPiperModel::predict_latent(
     return output;
 }
 
-std::vector<float> SanoPiperModel::synthesize(
+bool SanoModel::synthesize(
     ModelLoader& loader,
     const std::vector<int32_t>& token_ids,
     float speaking_rate,
-    ggml_backend_t backend
+    ggml_backend_t backend,
+    const AudioCallback& sink
 ) {
+    if (config_.graph == SanoGraph::Tiny) {
+        ParallelScope cores;
+        SanoFloats states;
+        const int max_frames = INFLECT_SANO_MAX_FRAMES > 0 ? INFLECT_SANO_MAX_FRAMES : INT32_MAX / 2;
+        const std::vector<int32_t> durations = dsp_.tiny_durations(
+            token_ids, config_.duration_length_scale * speaking_rate, max_frames, states);
+        if (durations.empty()) return false;
+        const SanoFloats controls = dsp_.tiny_controls(states, durations);
+        return dsp_.render(controls.data(), static_cast<int>(controls.size() / SanoDsp::kControls), sink);
+    }
     packed_conv::profile_reset();
     const uint32_t started = runtime_now_ms();
     // Amy's ~880 KB GGUF fits alongside bounded decoder graphs. One sequential
     // read also makes later utterances independent of SD-card latency.
     loader.cache_weights(1024 * 1024);
-    if (!loader.select({"duration."})) return {};
+    if (!loader.select({"duration."})) return false;
     std::vector<int32_t> durations =
         predict_durations(loader, token_ids, speaking_rate, backend);
     loader.release_selected();
-    if (durations.empty()) return {};
+    if (durations.empty()) return false;
 
-    if (!loader.select({"acoustic."})) return {};
-    SanoPiperFrontOutput front =
+    if (!loader.select({"acoustic."})) return false;
+    SanoFrontOutput front =
         predict_latent(loader, token_ids, durations, backend);
     loader.release_selected();
-    if (front.latent.empty() || front.frames <= 0) return {};
+    if (front.latent.empty() || front.frames <= 0) return false;
+    if (config_.graph == SanoGraph::Nano) {
+        ParallelScope cores;
+        const SanoFloats controls = dsp_.mel_controls(front.latent.data(), front.channels, front.frames);
+        std::vector<float>().swap(front.latent);
+        return dsp_.render(controls.data(), front.frames, sink);
+    }
 
     std::vector<float> audio = decoder_.decode(
         loader, std::move(front.latent), front.frames, backend);
     packed_conv::profile_log(runtime_now_ms() - started);
-    return audio;
+    if (audio.empty()) return false;
+    sink(audio.data(), audio.size());
+    return true;
 }
 
 } // namespace inflect

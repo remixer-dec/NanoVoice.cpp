@@ -8,7 +8,7 @@
 #include "v2_symbols.h"
 #include "vocoder_quant_math.h"
 #include "model_loader.h"
-#include "sano_piper_model.h"
+#include "sano_model.h"
 #include "memory_trace.h"
 #include "inference_runtime.h"
 #include "utils.h"
@@ -654,11 +654,13 @@ bool Synthesizer::load_sano(const std::string& model_path,
     auto loader = std::make_unique<ModelLoader>();
     if (!loader->open(model_path)) return false;
 
-    auto model = std::make_unique<SanoPiperModel>();
+    auto model = std::make_unique<SanoModel>();
     if (!model->configure(*loader)) {
         fprintf(stderr, "[Synthesizer] Sano model metadata is invalid\n");
         return false;
     }
+    // Everything the model reads from the GGUF metadata is now configured.
+    loader->drop_metadata();
 
     auto frontend = std::make_unique<SanoFrontend>();
     if (!frontend->load_lexicon(lexicon_path, model->config())) {
@@ -672,9 +674,11 @@ bool Synthesizer::load_sano(const std::string& model_path,
     sano_frontend_ = std::move(frontend);
     sano_model_ = std::move(model);
     fprintf(stderr,
-            "[Synthesizer] Loaded Sano Piperlite model=%s lexicon=%s "
+            "[Synthesizer] Loaded Sano model=%s lexicon=%s graph=%s "
             "voice=%s language=%s sample_rate=%d\n",
             model_path.c_str(), lexicon_path.c_str(),
+            sano_model_->config().graph == SanoGraph::Piperlite ? "piperlite"
+                : sano_model_->config().graph == SanoGraph::Nano ? "nano" : "tiny",
             sano_model_->config().voice.c_str(),
             sano_model_->config().language.c_str(), sample_rate_);
     mem_trace_rss("after sano load");
@@ -792,16 +796,18 @@ bool Synthesizer::synthesize_sano_streaming(
         }
 
         const uint32_t started_ms = runtime_now_ms();
-        const std::vector<float> audio = sano_model_->synthesize(
-            *sano_loader_, frontend.tokens, params.speaking_rate, g_backend);
+        size_t samples = 0;
+        const bool ok = sano_model_->synthesize(
+            *sano_loader_, frontend.tokens, params.speaking_rate, g_backend,
+            [&](const float* audio, size_t count) {
+                samples += count;
+                callback(audio, count);
+            });
         fprintf(stderr,
                 "[SanoStage] tokens=%zu samples=%zu speaking_rate=%.3f elapsed_ms=%u\n",
-                frontend.tokens.size(), audio.size(), params.speaking_rate,
+                frontend.tokens.size(), samples, params.speaking_rate,
                 static_cast<unsigned>(runtime_now_ms() - started_ms));
-        if (audio.empty() || runtime_cancelled()) return false;
-        callback(audio.data(), audio.size());
-        if (runtime_cancelled()) return false;
-        // Release this sentence's float audio before starting the next one.
+        if (!ok || samples == 0 || runtime_cancelled()) return false;
     }
     return sentences != 0;
 }

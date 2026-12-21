@@ -67,7 +67,9 @@ set(TTS_SOURCES
     src/vocoder_model.cpp
     src/text_frontend.cpp
     src/sano_frontend.cpp
-    src/sano_piper_model.cpp
+    src/sano_model.cpp
+    src/sano_dsp.cpp
+    src/model_discovery.cpp
     src/sano_piper_decoder.cpp
     src/v2_symbols.cpp
     src/v2_frontend.cpp
@@ -114,6 +116,16 @@ if(BUILD_TESTING)
     target_compile_definitions(test-sano-pipeline PRIVATE LOW_MEMORY_DEVICE)
     target_link_libraries(test-sano-pipeline PRIVATE ggml)
     add_test(NAME sano-pipeline COMMAND test-sano-pipeline)
+    add_executable(test-sano-dsp-golden tests/test_sano_dsp_golden.cpp ${TTS_SOURCES})
+    target_include_directories(test-sano-dsp-golden PRIVATE src ggml/include)
+    target_compile_definitions(test-sano-dsp-golden PRIVATE LOW_MEMORY_DEVICE) # the device conv paths
+    target_link_libraries(test-sano-dsp-golden PRIVATE ggml)
+    foreach(voice ru-irina-nano en-hfc-26k es-davefx-nano)
+        if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/golden/sano-${voice} AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/models/sano-${voice}.gguf)
+            add_test(NAME sano-dsp-golden-${voice} COMMAND test-sano-dsp-golden
+                ${CMAKE_CURRENT_SOURCE_DIR}/models/sano-${voice}.gguf ${CMAKE_CURRENT_SOURCE_DIR}/golden/sano-${voice})
+        endif()
+    endforeach()
     add_executable(test-matrix-row tests/test_matrix_row.cpp ${TTS_SOURCES})
     target_include_directories(test-matrix-row PRIVATE src ggml/include)
     target_link_libraries(test-matrix-row PRIVATE ggml)
@@ -121,7 +133,7 @@ if(BUILD_TESTING)
     add_executable(test-chotu-golden tests/test_chotu_golden.cpp ${TTS_SOURCES})
     target_include_directories(test-chotu-golden PRIVATE src ggml/include)
     target_link_libraries(test-chotu-golden PRIVATE ggml)
-    # Input statistics for tools/quantize_{chotu,atom}.py --stats.
+    # Input statistics for tools/quantize_{chotu,atom,sano}.py --stats.
     add_executable(quant-calibrate tools/quant_calibrate.cpp ${TTS_SOURCES})
     target_include_directories(quant-calibrate PRIVATE src ggml/include)
     target_link_libraries(quant-calibrate PRIVATE ggml)

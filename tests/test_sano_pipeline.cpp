@@ -89,7 +89,7 @@ float number(size_t index) {
 struct Fixture {
     ggml_context* ctx = ggml_init({2 * 1024 * 1024, nullptr, false});
     gguf_context* gguf = gguf_init_empty();
-    inflect::SanoPiperConfig config;
+    inflect::SanoConfig config;
     bool quantized;
     int weights = 0;
     explicit Fixture(bool quant) : quantized(quant) {

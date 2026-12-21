@@ -1,4 +1,4 @@
-// Input statistics for tools/quantize_{chotu,atom}.py --stats: for every
+// Input statistics for tools/quantize_{chotu,atom,sano}.py --stats: for every
 // matrix, the number of input rows n, sum(x) and sum(x x^T) over all rows it
 // sees while synthesizing TEXT_FILE (one utterance per line) with every voice.
 //
@@ -6,6 +6,9 @@
 // float64 products.
 #include "atom_frontend.h"
 #include "chotu_synthesizer.h"
+#include "inflect-nano.h"
+#include "sano_dsp.h"
+#include "vocoder_model.h"
 #include "model_loader.h"
 #include <algorithm>
 #include <cstdio>
@@ -35,12 +38,20 @@ void collect(const char* probe, const float* x, size_t count, void*) {
         s.products.assign(static_cast<size_t>(s.in) * s.in, 0);
     }
     const int in = s.in;
+    // Upper triangle here, mirrored once at the end.
     for (size_t r = 0; r + in <= count; r += in, ++s.n)
         for (int i = 0; i < in; ++i) {
             s.sum[i] += x[r + i];
             double* row = s.products.data() + static_cast<size_t>(i) * in;
-            for (int j = 0; j < in; ++j) row[j] += static_cast<double>(x[r + i]) * x[r + j];
+            const double xi = x[r + i];
+            for (int j = i; j < in; ++j) row[j] += xi * x[r + j];
         }
+}
+
+void mirror(Stats& s) {
+    for (int i = 0; i < s.in; ++i)
+        for (int j = 0; j < i; ++j)
+            s.products[static_cast<size_t>(i) * s.in + j] = s.products[static_cast<size_t>(j) * s.in + i];
 }
 
 bool run_chotu(const char* model, const char* lexicon, const std::vector<std::string>& lines) {
@@ -68,12 +79,26 @@ bool run_atom(const char* model_path, const char* lexicon, const std::vector<std
     atom_set_probe(nullptr, nullptr);
     return true;
 }
+// Sano: the Conv1d layers of the GGML graphs (Piperlite, the nano front) and
+// the nano/tiny synth-control network. Transposed convolutions are not probed.
+bool run_sano(const char* model, const char* lexicon, const std::vector<std::string>& lines) {
+    Synthesizer::init_backend(1);
+    Synthesizer synth;
+    if (!synth.load_sano(model, lexicon)) return false;
+    sano_set_probe(collect, nullptr);
+    packed_conv::set_probe(collect, nullptr);
+    for (const auto& line : lines)
+        if (synth.synthesize_sano(line, SanoSynthParams{}).empty()) return false;
+    sano_set_probe(nullptr, nullptr);
+    packed_conv::set_probe(nullptr, nullptr);
+    return true;
+}
 } // namespace
 
 int main(int argc, char** argv) {
     const std::string family = argc > 1 ? argv[1] : "";
-    if (argc != 6 || (family != "chotu" && family != "atom")) {
-        std::fprintf(stderr, "usage: %s chotu|atom MODEL_F32.gguf LEXICON.alx TEXT_FILE OUT.stats\n", argv[0]);
+    if (argc != 6 || (family != "chotu" && family != "atom" && family != "sano")) {
+        std::fprintf(stderr, "usage: %s chotu|atom|sano MODEL_F32.gguf LEXICON TEXT_FILE OUT.stats\n", argv[0]);
         return 2;
     }
     {
@@ -81,20 +106,28 @@ int main(int argc, char** argv) {
         // [out, in, kernel] convolutions read in * kernel values per row.
         ModelLoader loader;
         if (!loader.open(argv[2]) || !loader.select({})) return 1;
+        // A ".bias" gives the row count where GGML dropped a trailing 1.
         for (const auto& name : loader.tensor_names()) {
             const auto* t = loader.get_tensor(name);
-            g_widths[name] = ggml_nelements(t) / t->ne[std::max(ggml_n_dims(t), 2) - 1];
+            const size_t dot = name.rfind(".weight");
+            const std::string bias_name = dot != std::string::npos && dot + 7 == name.size()
+                ? name.substr(0, dot) + ".bias" : "";
+            const auto* bias = loader.has_tensor(bias_name) ? loader.get_tensor(bias_name) : nullptr;
+            g_widths[name] = ggml_nelements(t) /
+                (bias ? ggml_nelements(bias) : t->ne[std::max(ggml_n_dims(t), 2) - 1]);
         }
     }
     std::vector<std::string> lines;
     std::ifstream text(argv[4]);
     for (std::string line; std::getline(text, line);)
         if (!line.empty()) lines.push_back(line);
-    if (!(family == "chotu" ? run_chotu : run_atom)(argv[2], argv[3], lines)) return 1;
+    const auto run = family == "chotu" ? run_chotu : family == "atom" ? run_atom : run_sano;
+    if (!run(argv[2], argv[3], lines)) return 1;
 
     std::FILE* out = std::fopen(argv[5], "wb");
     if (!out) return 1;
-    for (const auto& [name, s] : g_stats) {
+    for (auto& [name, s] : g_stats) {
+        mirror(s);
         std::fprintf(out, "%s %d %lld\n", name.c_str(), s.in, static_cast<long long>(s.n));
         std::fwrite(s.sum.data(), sizeof(double), s.sum.size(), out);
         std::fwrite(s.products.data(), sizeof(double), s.products.size(), out);

@@ -200,7 +200,7 @@ int main() {
     const std::string path = "sano_frontend_test.snl";
     if (!write_test_lexicon(path)) return 1;
 
-    inflect::SanoPiperConfig config;
+    inflect::SanoConfig config;
     config.language = "en";
     config.voice = "amy";
     config.frontend_hash = std::string(64, '0');

@@ -39,7 +39,7 @@ bool ModelLoader::load_selected(const std::string& path, const std::vector<std::
 }
 
 bool ModelLoader::open(const std::string& path) {
-    if (gguf_) {
+    if (file_) {
         if (path_ == path) return true;
         fprintf(stderr,
                 "[ModelLoader] Loader already indexes a different GGUF: %s\n",
@@ -68,14 +68,17 @@ bool ModelLoader::open(const std::string& path) {
         return false;
     }
 
+    tensors_.reserve(n_tensors);
     for (int i = 0; i < n_tensors; i++) {
         const char* name = gguf_get_tensor_name(gguf_, i);
-        if (!ggml_get_tensor(ctx_, name)) {
+        ggml_tensor* tensor = ggml_get_tensor(ctx_, name);
+        if (!tensor) {
             fprintf(stderr,
                     "[ModelLoader] GGUF tensor missing from context: %s\n",
                     name);
             return false;
         }
+        tensors_.emplace_back(tensor, gguf_get_data_offset(gguf_) + gguf_get_tensor_offset(gguf_, i));
     }
 
     file_ = std::fopen(path.c_str(), "rb");
@@ -110,12 +113,11 @@ void ModelLoader::release_selected() {
 
 bool ModelLoader::cache_weights(size_t max_bytes) {
     if (cached_weights_) return true;
-    if (!gguf_ || !ctx_ || !file_) return false;
+    if (!ctx_ || !file_) return false;
     const auto buft = runtime_weight_buffer_type();
     const size_t alignment = ggml_backend_buft_get_alignment(buft);
     size_t bytes = 0;
-    for (int i = 0; i < gguf_get_n_tensors(gguf_); ++i) {
-        const auto* tensor = ggml_get_tensor(ctx_, gguf_get_tensor_name(gguf_, i));
+    for (const auto& [tensor, offset] : tensors_) {
         bytes = align_up(bytes, alignment);
         const size_t size = ggml_backend_buft_get_alloc_size(buft, tensor);
         if (bytes > max_bytes || size > max_bytes - bytes) return false;
@@ -130,8 +132,41 @@ bool ModelLoader::cache_weights(size_t max_bytes) {
     return true;
 }
 
+void ModelLoader::drop_metadata() {
+    if (gguf_) gguf_free(gguf_);
+    gguf_ = nullptr;
+}
+
+bool ModelLoader::unpack_rows(const std::string& name, int64_t count, int64_t rows, ggml_type type) {
+    ggml_tensor* tensor = ctx_ ? ggml_get_tensor(ctx_, name.c_str()) : nullptr;
+    const int64_t block = ggml_blck_size(type);
+    if (!tensor || tensor->data || unpacked(tensor) || rows < 1 || count < rows ||
+        count % rows || count > ggml_nelements(tensor) ||
+        !ggml_get_type_traits(tensor->type)->to_float) {
+        fprintf(stderr, "[ModelLoader] Cannot unpack %s\n", name.c_str());
+        return false;
+    }
+    unpacked_.push_back({tensor, {tensor->type, ggml_nbytes(tensor), count}});
+    const int64_t width = (count / rows + block - 1) / block * block;
+    tensor->type = type;
+    tensor->ne[0] = width;
+    tensor->ne[1] = rows;
+    tensor->ne[2] = tensor->ne[3] = 1;
+    tensor->nb[0] = ggml_type_size(type);
+    tensor->nb[1] = ggml_row_size(type, width);
+    tensor->nb[2] = tensor->nb[3] = tensor->nb[1] * rows;
+    return true;
+}
+
+const ModelLoader::Unpacked* ModelLoader::unpacked(const ggml_tensor* tensor) const {
+    for (const auto& item : unpacked_) {
+        if (item.first == tensor) return &item.second;
+    }
+    return nullptr;
+}
+
 bool ModelLoader::select(const std::vector<std::string>& prefixes) {
-    if (!gguf_ || !ctx_ || !file_) {
+    if (!ctx_ || !file_) {
         fprintf(stderr, "[ModelLoader] Cannot select tensors before opening GGUF\n");
         return false;
     }
@@ -148,22 +183,21 @@ bool ModelLoader::select(const std::vector<std::string>& prefixes) {
         size_t bytes;
     };
 
-    const int n_tensors = gguf_get_n_tensors(gguf_);
+    const int n_tensors = static_cast<int>(tensors_.size());
     ggml_backend_buffer_type_t buft = runtime_weight_buffer_type();
     const size_t alignment = ggml_backend_buft_get_alignment(buft);
     size_t total_alloc = 0;
     size_t total_size = 0;
     std::vector<SelectedTensor> selected;
     selected.reserve(n_tensors);
-    for (int i = 0; i < n_tensors; i++) {
-        const char* name = gguf_get_tensor_name(gguf_, i);
-        if (!selected_tensor(name, selected_prefixes)) continue;
-        ggml_tensor* tensor = ggml_get_tensor(ctx_, name);
+    for (const auto& [tensor, file_offset] : tensors_) {
+        if (!selected_tensor(tensor->name, selected_prefixes)) continue;
         total_alloc = align_up(total_alloc, alignment);
-        const size_t bytes = ggml_nbytes(tensor);
+        const Unpacked* packed = unpacked(tensor);
+        const size_t bytes = packed ? packed->bytes : ggml_nbytes(tensor);
         selected.push_back({
             tensor,
-            gguf_get_data_offset(gguf_) + gguf_get_tensor_offset(gguf_, i),
+            file_offset,
             total_alloc,
             bytes,
         });
@@ -204,7 +238,7 @@ bool ModelLoader::select(const std::vector<std::string>& prefixes) {
     bool bulk_layout = ggml_backend_buffer_is_host(buffer_);
     for (const SelectedTensor& item : selected) {
         bulk_layout =
-            bulk_layout &&
+            bulk_layout && !unpacked(item.tensor) &&
             item.file_offset == first_file_offset + item.buffer_offset;
     }
 
@@ -235,6 +269,10 @@ bool ModelLoader::select(const std::vector<std::string>& prefixes) {
                 fprintf(stderr, "[ModelLoader] Failed to seek tensor %s\n",
                         item.tensor->name);
                 return false;
+            }
+            if (const Unpacked* packed = unpacked(item.tensor)) {
+                if (!read_unpacked(item.tensor, *packed)) return false;
+                continue;
             }
             size_t done = 0;
             while (done < item.bytes) {
@@ -273,6 +311,27 @@ bool ModelLoader::select(const std::vector<std::string>& prefixes) {
     return true;
 }
 
+bool ModelLoader::read_unpacked(ggml_tensor* tensor, const Unpacked& packed) {
+    std::vector<uint8_t> raw(packed.bytes);
+    if (std::fread(raw.data(), 1, raw.size(), file_) != raw.size()) {
+        fprintf(stderr, "[ModelLoader] Short read for tensor %s\n", tensor->name);
+        return false;
+    }
+    const int64_t width = tensor->ne[0], rows = tensor->ne[1], used = packed.count / rows;
+    std::vector<float> values(static_cast<size_t>(raw.size() / ggml_type_size(packed.type) *
+                                                  ggml_blck_size(packed.type)));
+    ggml_get_type_traits(packed.type)->to_float(raw.data(), values.data(),
+                                                static_cast<int64_t>(values.size()));
+    std::vector<float> matrix(static_cast<size_t>(width * rows), 0.0f);
+    for (int64_t r = 0; r < rows; ++r) {
+        std::copy_n(values.begin() + r * used, used, matrix.begin() + r * width);
+    }
+    std::vector<uint8_t> data(ggml_nbytes(tensor));
+    ggml_quantize_chunk(tensor->type, matrix.data(), data.data(), 0, rows, width, nullptr);
+    ggml_backend_tensor_set(tensor, data.data(), 0, data.size());
+    return true;
+}
+
 ggml_tensor* ModelLoader::get_tensor(const std::string& name) const {
     ggml_tensor* tensor = ctx_ ? ggml_get_tensor(ctx_, name.c_str()) : nullptr;
     if (!tensor || !tensor->data) {
@@ -287,6 +346,7 @@ bool ModelLoader::has_tensor(const std::string& name) const {
 }
 
 int32_t ModelLoader::get_i32(const std::string& key, int32_t default_val) const {
+    if (!gguf_) return default_val;
     int idx = gguf_find_key(gguf_, key.c_str());
     if (idx < 0) return default_val;
     switch (gguf_get_kv_type(gguf_, idx)) {
@@ -303,6 +363,7 @@ int32_t ModelLoader::get_i32(const std::string& key, int32_t default_val) const 
 }
 
 float ModelLoader::get_f32(const std::string& key, float default_val) const {
+    if (!gguf_) return default_val;
     int idx = gguf_find_key(gguf_, key.c_str());
     if (idx < 0) return default_val;
     switch (gguf_get_kv_type(gguf_, idx)) {
@@ -321,6 +382,7 @@ float ModelLoader::get_f32(const std::string& key, float default_val) const {
 }
 
 std::string ModelLoader::get_string(const std::string& key, const std::string& default_val) const {
+    if (!gguf_) return default_val;
     int idx = gguf_find_key(gguf_, key.c_str());
     if (idx < 0) return default_val;
     if (gguf_get_kv_type(gguf_, idx) != GGUF_TYPE_STRING) return default_val;
@@ -334,16 +396,13 @@ bool ModelLoader::has_key(const std::string& key) const {
 
 std::vector<std::string> ModelLoader::tensor_names() const {
     std::vector<std::string> names;
-    const int n_tensors = gguf_ ? gguf_get_n_tensors(gguf_) : 0;
-    names.reserve(n_tensors);
-    for (int i = 0; i < n_tensors; i++) {
-        names.emplace_back(gguf_get_tensor_name(gguf_, i));
-    }
+    names.reserve(tensors_.size());
+    for (const auto& item : tensors_) names.emplace_back(item.first->name);
     return names;
 }
 
 size_t ModelLoader::n_tensors() const {
-    return gguf_ ? (size_t)gguf_get_n_tensors(gguf_) : 0;
+    return tensors_.size();
 }
 
 } // namespace inflect

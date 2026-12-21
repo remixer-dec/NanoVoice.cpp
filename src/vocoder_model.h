@@ -84,6 +84,12 @@ namespace packed_conv {
 void profile_reset();
 void profile_log(uint32_t elapsed_ms);
 
+// Calibration (tools/quant_calibrate.cpp): conv1d reports its input as one
+// [in * kernel] row per output frame under "x:<weight name>". Floating weights
+// only; null disables it.
+using Probe = void (*)(const char* name, const float* x, size_t count, void* user);
+void set_probe(Probe probe, void* user);
+
 // Scoped to graph construction and execution on one synthesis thread. Workers
 // receive immutable cache pointers in their op data; weights stay stage-local.
 class Q4WeightCache {

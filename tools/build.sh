@@ -109,7 +109,9 @@ CXX_SOURCES=(
   src/v2_frontend.cpp
   src/v2_model.cpp
   src/sano_frontend.cpp
-  src/sano_piper_model.cpp
+  src/sano_model.cpp
+  src/sano_dsp.cpp
+  src/model_discovery.cpp
   src/sano_piper_decoder.cpp
   ggml/src/ggml.cpp
   ggml/src/ggml-backend.cpp

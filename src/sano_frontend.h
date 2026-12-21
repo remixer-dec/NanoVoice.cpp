@@ -8,14 +8,15 @@
 
 namespace inflect {
 
-struct SanoPiperConfig;
+struct SanoConfig;
 
 struct SanoFrontendResult {
     bool ok = false;
     std::string normalized_text;
     // Raw voice phoneme ids, without Piper framing/padding.
     std::vector<uint8_t> phoneme_ids;
-    // Piper framing: [BOS, PAD, (id, PAD)*, EOS].
+    // Piper framing: [BOS, PAD, (id, PAD)*, EOS], or [BOS, id*, EOS] for
+    // voices without pads (SanoConfig::pad_tokens).
     std::vector<int32_t> tokens;
     // Dictionary misses, including words successfully handled by spelling.
     std::vector<std::string> oov_words;
@@ -24,7 +25,7 @@ struct SanoFrontendResult {
     std::vector<std::string> unpronounceable_words;
 };
 
-// Flash/file-backed Sano Piperlite frontend.  SNL1 is intentionally separate
+// Flash/file-backed Sano frontend.  SNL1 is intentionally separate
 // from IVL2: Inflect-v2 lexicons remain byte-for-byte compatible and can keep
 // using V2Frontend.  SNL1 uses a fixed open-addressed hash table for expected
 // O(1) word lookup instead of a sparse sorted scan.
@@ -36,12 +37,12 @@ public:
     SanoFrontend(const SanoFrontend&) = delete;
     SanoFrontend& operator=(const SanoFrontend&) = delete;
 
-    bool load_lexicon(const std::string& path, const SanoPiperConfig& config);
+    bool load_lexicon(const std::string& path, const SanoConfig& config);
     bool loaded() const { return file_ != nullptr && entry_count_ != 0; }
 
     SanoFrontendResult process(
         const std::string& text,
-        const SanoPiperConfig& config) const;
+        const SanoConfig& config) const;
 
     bool lookup(std::string_view word, std::vector<uint8_t>& ids) const;
     std::string normalize(const std::string& text) const;
@@ -72,15 +73,15 @@ private:
 
     bool spell_ascii_word(
         std::string_view word,
-        const SanoPiperConfig& config,
+        const SanoConfig& config,
         std::vector<uint8_t>& ids) const;
     bool spell_word(
         std::string_view word,
-        const SanoPiperConfig& config,
+        const SanoConfig& config,
         std::vector<uint8_t>& ids) const;
     bool pronounce_word(
         std::string_view word,
-        const SanoPiperConfig& config,
+        const SanoConfig& config,
         std::vector<uint8_t>& ids) const;
     bool pronounce_russian_word(
         std::string_view word,

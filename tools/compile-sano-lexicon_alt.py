@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile a flash-backed SNL1 Piperlite pronunciation lexicon.
+"""Compile a flash-backed SNL1 Sano pronunciation lexicon.
 
 Phonemization is deliberately host-side.  The emitted file contains only
 lowercase UTF-8 words and raw Piper phoneme IDs, so the target needs neither

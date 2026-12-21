@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile an SNL1 or SNL2 lexicon for sanoTTS Piperlite.
+"""Compile an SNL1 or SNL2 lexicon for sanoTTS voices.
 
 SNL1 is a separate format from Inflect v2 IVL2.  Existing IVL2 files and the
 V2Frontend reader are not modified.  SNL1 stores raw per-word Piper phoneme
@@ -606,7 +606,7 @@ def main(argv: list[str] | None = None) -> int:
     manifest_path = args.manifest or args.output.with_suffix(".manifest.json")
     manifest = {
         "format": f"sanotts_{args.format}_manifest_v1",
-        "frontend": "piperlite",
+        "frontend": "sanotts",
         "language": language,
         "espeak_voice": espeak_voice,
         "resolved_espeak_voice": backend.language,

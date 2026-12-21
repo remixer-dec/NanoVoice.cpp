@@ -2,6 +2,7 @@
 #include "utils.h"
 #include "atom_cli.h"
 #include "chotu_cli.h"
+#include "model_discovery.h"
 #include "../ggml/include/gguf.h"
 #include <cstdlib>
 #include <cstdio>
@@ -11,6 +12,7 @@
 #include <sstream>
 #include <vector>
 #include <string>
+#include <sys/stat.h>
 
 #ifndef INFLECT_VOCODER_BACKEND
 #define INFLECT_VOCODER_BACKEND neural
@@ -55,6 +57,42 @@ static std::string gguf_architecture(const std::string& path) {
     return architecture;
 }
 
+// A model directory as --model (see inflect::find_models): the model whose id
+// is --voice, else the first found, or with a --voice naming a speaker the
+// first Atom or Chotu model. Its lexicon, and V1's vocoder, apply unless given.
+static bool pick_model(std::vector<std::string>& args, std::string& model, bool lexicon) {
+    struct stat info;
+    if (stat(model.c_str(), &info) != 0 || !S_ISDIR(info.st_mode)) return true;
+    std::string name;
+    bool vocoder = false;
+    for (size_t i = 1; i < args.size(); ++i) {
+        if (args[i] == "--voice" && i + 1 < args.size()) name = args[i + 1];
+        vocoder |= args[i] == "-v";
+    }
+    const std::vector<inflect::FoundModel> found = inflect::find_models(model);
+    const inflect::FoundModel* pick = nullptr;
+    for (const inflect::FoundModel& candidate : found)
+        if (!pick && candidate.id == name) pick = &candidate;
+    for (const inflect::FoundModel& candidate : found) {
+        const bool speakers = candidate.family == inflect::ModelFamily::Atom ||
+                              candidate.family == inflect::ModelFamily::Chotu;
+        if (!pick && (name.empty() || speakers)) pick = &candidate;
+    }
+    if (!pick) {
+        fprintf(stderr, "No model %s in %s; found:", name.c_str(), model.c_str());
+        for (const inflect::FoundModel& candidate : found) fprintf(stderr, " %s", candidate.id.c_str());
+        fprintf(stderr, "\n");
+        return false;
+    }
+    for (size_t i = 1; i + 1 < args.size(); ++i)
+        if (args[i] == "--model") args[i + 1] = pick->model;
+    if (!lexicon && !pick->lexicon.empty()) args.insert(args.end(), {"--lexicon", pick->lexicon});
+    if (!vocoder && !pick->vocoder.empty()) args.insert(args.end(), {"-v", pick->vocoder});
+    model = pick->model;
+    fprintf(stderr, "Model %s: %s lexicon=%s\n", pick->id.c_str(), pick->model.c_str(), pick->lexicon.c_str());
+    return true;
+}
+
 // --model and --lexicon become the family-specific options named by the GGUF's
 // general.architecture, so each family keeps its own parser.
 static bool resolve_model_args(std::vector<std::string>& args) {
@@ -63,7 +101,8 @@ static bool resolve_model_args(std::vector<std::string>& args) {
         {"inflect-atom-v3", "--atom-model", "--atom-lexicon"},
         {"chotu-tts-v0.3", "--chotu-model", "--chotu-lexicon"},
         {"inflect-v2", "--v2-model", "--v2-lexicon"},
-        {"sanotts-piperlite", "--sano-model", "--sano-lexicon"},
+        {"sanotts", "--sano-model", "--sano-lexicon"},
+        {"sanotts-piperlite", "--sano-model", "--sano-lexicon"}, // before sanotts.graph
         {"inflect-acoustic", "-a", "-d"},
     };
     std::string model;
@@ -82,6 +121,7 @@ static bool resolve_model_args(std::vector<std::string>& args) {
         if (lexicon) fprintf(stderr, "--lexicon requires --model\n");
         return !lexicon;
     }
+    if (!pick_model(args, model, lexicon)) return false;
     const std::string architecture = gguf_architecture(model);
     for (const Family& family : families) {
         if (architecture != family.architecture) continue;
@@ -105,6 +145,7 @@ int main(int argc, char** argv) {
     for (std::string& arg : arg_strings) arg_pointers.push_back(arg.data());
     arg_pointers.push_back(nullptr);
     argv = arg_pointers.data();
+    argc = static_cast<int>(arg_strings.size());
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--atom-model") == 0 ||
@@ -125,8 +166,8 @@ int main(int argc, char** argv) {
     std::string model_family = "v1";
     std::string v2_model_path;
     std::string v2_lexicon_path;
-    std::string sano_model_path = "sano_piperlite.gguf";
-    std::string sano_lexicon_path = "sano_lexicon.snl";
+    std::string sano_model_path;
+    std::string sano_lexicon_path;
     std::string token_file;
     std::string noise_file;
     bool tokens_blanked = false;
@@ -213,7 +254,6 @@ int main(int argc, char** argv) {
             tokens_blanked = true;
         }
     }
-    if (model_family == "piperlite") model_family = "sano";
     if (model_family != "v1" && model_family != "v2" &&
         model_family != "sano") {
         fprintf(stderr,
@@ -351,14 +391,19 @@ int main(int argc, char** argv) {
     }
 
     if (model_family == "sano") {
+        if (sano_model_path.empty() || sano_lexicon_path.empty()) {
+            fprintf(stderr, "Sano requires --model MODEL.gguf --lexicon LEXICON.snl, or --model DIR [--voice NAME]\n");
+            Synthesizer::free_backend();
+            return 1;
+        }
         if (!synth.load_sano(sano_model_path, sano_lexicon_path)) {
-            fprintf(stderr, "Failed to load Sano Piperlite assets\n");
+            fprintf(stderr, "Failed to load Sano assets\n");
             Synthesizer::free_backend();
             return 1;
         }
         SanoSynthParams params;
         params.speaking_rate = sano_speaking_rate;
-        fprintf(stderr, "Synthesizing Sano Piperlite: %s\n", text.c_str());
+        fprintf(stderr, "Synthesizing Sano: %s\n", text.c_str());
         const std::vector<float> audio = synth.synthesize_sano(text, params);
         if (audio.empty()) {
             fprintf(stderr, "Sano synthesis failed; output file not written\n");
