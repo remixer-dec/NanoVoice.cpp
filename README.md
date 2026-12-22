@@ -5,22 +5,21 @@ is a C++/GGML runtime for several compact TTS models, optimized for an ESP32-S3
 with 8 MB of PSRAM and can be built for any platform for CPU inference. Inference
 needs no Python and no network.
 
-| Model | Languages and voices | Time to speech | RTF | Peak RAM | Download size | License |
+| Model | Languages and voices | Time to speech | RTF | Peak RAM, MB | Download, MB<br>model / lexicon | License |
 | --- | --- | --- | --- | --- | --- | --- |
-| [Inflect Atom v3](https://huggingface.co/remixerdec/Inflect-Atom-v3-GGUF) | English: x6 | 1.0 s cold, 0.5 s warm | 0.66–0.74 | 1.1–2.1 MB | 0.64 MB + 1.99 MB lexicon | Apache-2.0 |
-| [Chotu-TTS v0.3](https://huggingface.co/remixerdec/Chotu-TTS-v0.3-GGUF) | English: x8 | 1.9 s cold, 1.2 s warm | 0.91–1.10<br>depending on voice | 2.5–3.0 MB | 0.75 MB + 1.99 MB lexicon | Apache-2.0 |
-| [sanoTTS tiny](https://huggingface.co/remixerdec/SanoTTS-GGUF) (26K) | English: x1 | 0.5 s | 0.32–0.33 | 0.4–0.7 MB | 0.04 MB + 0.52 MB lexicon | GPL-3.0 |
-| [sanoTTS nano](https://huggingface.co/remixerdec/SanoTTS-GGUF) (110K) | Russian: x1; Spanish: x1 | 0.6 s | 0.45–0.63 | 0.6–0.9 MB | 0.11 MB + 0.26–0.41 MB lexicon | GPL-3.0 |
-| [sanoTTS Piperlite](https://huggingface.co/remixerdec/SanoTTS-GGUF) | English: x4; Vietnamese: x1; Indonesian: x1; Russian: x2 | 1.6 s (0.51M voice) | 1.5–1.9 (0.51M voice) | 1.3–2.0 MB (0.51M voice) | 0.34–1.12 MB per voice + lexicon | GPL-3.0 |
-| [Inflect-Nano v1](https://huggingface.co/remixerdec/Inflect-Nano-v1-GGUF) | English | 3.5 s Griffin-Lim<br>15.3 s neural | N/A | 1.3 MB Griffin-Lim<br>4.7 MB neural | 2.9 MB + 2.5 MB dictionary | Apache-2.0 |
-| [Inflect-Nano v2](https://huggingface.co/remixerdec/Inflect-Nano-v2-GGUF) | English | 20.1 s | N/A | 6.4 MB | 2.50 MB + 1.6 MB lexicon | Apache-2.0 |
-| [Inflect-Micro v2](https://huggingface.co/remixerdec/Inflect-Micro-v2-GGUF) | English | N/A | N/A | — | 5.46 MB + 1.6 MB lexicon | Apache-2.0 |
+| [Inflect Atom v3](https://huggingface.co/remixerdec/Inflect-Atom-v3-GGUF) | English: x6 | 1.0 s cold, 0.5 s warm | 0.66–0.74 | 1.1–2.1 | 0.64 / 1.99 | Apache-2.0 |
+| [Chotu-TTS v0.3](https://huggingface.co/remixerdec/Chotu-TTS-v0.3-GGUF) | English: x8 | 1.9 s cold, 1.2 s warm | 0.91–1.10<br>depending on voice | 2.5–3.0 | 0.75 / 1.99 | Apache-2.0 |
+| [sanoTTS](https://huggingface.co/remixerdec/SanoTTS-GGUF)<br>tiny (26K)<br>nano (110K)<br>Piperlite (0.51M–1.83M) | English: x5<br>Russian: x3<br>Spanish: x1<br>Vietnamese: x1<br>Indonesian: x1 | <br>0.5 s<br>0.6 s<br>1.6 s | <br>0.32–0.33<br>0.45–0.63<br>1.5–1.9 | <br>0.4–0.7<br>0.6–0.9<br>1.3–2.0 | <br>0.04 / 0.52<br>0.11 / 0.26–0.41<br>0.34–1.12 / 0.03–0.52 | GPL-3.0 |
+| [Inflect-Nano v1](https://huggingface.co/remixerdec/Inflect-Nano-v1-GGUF) | English | 3.5 s Griffin-Lim<br>15.3 s neural | N/A | 1.3 Griffin-Lim<br>4.7 neural | 2.9 / 2.5 | Apache-2.0 |
+| [Inflect-Nano v2](https://huggingface.co/remixerdec/Inflect-Nano-v2-GGUF) | English | 20.1 s | N/A | 6.4 | 2.50 / 1.6 | Apache-2.0 |
+| [Inflect-Micro v2](https://huggingface.co/remixerdec/Inflect-Micro-v2-GGUF) | English | N/A | N/A | — | 5.46 / 1.6 | Apache-2.0 |
 
 Measured on an ESP32-S3. Time to speech is for the word "hey", from request to
 first audio, including model loading when cold. RTF is synthesis time without
 loading divided by audio length; below 1 is faster than realtime. RAM ranges run
-from "hey" to a 75-character sentence. Larger Piperlite voices are slower and
-need more memory.
+from "hey" to a 75-character sentence. Piperlite figures are
+for its smallest voice, ru-irina-0p51m; larger ones are slower and need more
+memory.
 
 Model links go to the converted GGUF weights. The upstream models are
 [Inflect-Nano v1](https://huggingface.co/owensong/Inflect-Nano-v1),
