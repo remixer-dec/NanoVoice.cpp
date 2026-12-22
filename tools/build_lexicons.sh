@@ -28,5 +28,5 @@ for voice in "${VOICES[@]}"; do
         --text "$(sample_text_for "$language")" \
         --format "${LEXICON_FORMAT:-snl2}" \
         --jobs "$JOBS" \
-        --output "$OUT_DIR/sano_lexicon_${voice}.snl"
+        --output "$OUT_DIR/sano_lexicon_${voice}.nvl"
 done

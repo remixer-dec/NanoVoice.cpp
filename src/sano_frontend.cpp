@@ -14,6 +14,7 @@ namespace {
 
 constexpr std::array<char, 4> kSnl1Magic{{'S', 'N', 'L', '1'}};
 constexpr std::array<char, 4> kSnl2Magic{{'S', 'N', 'L', '2'}};
+constexpr std::array<char, 4> kSnlrMagic{{'S', 'N', 'L', 'R'}};
 constexpr uint16_t kVersion = 1;
 constexpr uint16_t kHeaderSize = 88;
 constexpr uint16_t kBucketSize = 24;
@@ -210,6 +211,7 @@ bool SanoFrontend::load_lexicon(
     bucket_count_ = 0;
     block_count_ = 0;
     snl2_ = false;
+    ruleset_ = RulesetLexicon();
     word_scratch_.clear();
     block_scratch_.clear();
     path_ = path;
@@ -293,6 +295,21 @@ bool SanoFrontend::load_lexicon(
         }
         max_word_bytes_ = 255;
         max_token_bytes_ = 255;
+    } else if (magic == kSnlrMagic) {
+        const long size = std::fseek(file_, 0, SEEK_END) == 0 ? std::ftell(file_) : -1;
+        if (size < 0 || !ruleset_.load(file_, static_cast<uint64_t>(size))) {
+            std::fprintf(stderr, "[SanoFrontend] invalid SNLR ruleset: %s\n",
+                         path.c_str());
+            std::fclose(file_);
+            file_ = nullptr;
+            return false;
+        }
+        file_size_ = static_cast<uint64_t>(size);
+        entry_count_ = ruleset_.entry_count();
+        std::copy_n(ruleset_.language().begin(),
+                    std::min(ruleset_.language().size(), language.size()), language.begin());
+        max_word_bytes_ = 255;
+        max_token_bytes_ = 255;
     } else {
         std::fprintf(stderr, "[SanoFrontend] unsupported lexicon magic: %s\n",
                      path.c_str());
@@ -340,10 +357,9 @@ bool SanoFrontend::load_lexicon(
         snl2_hash_end <= block_offset_ && block_offset_ <= blob_offset_ &&
         snl2_block_end <= blob_offset_ &&
         blob_offset_ <= file_size_;
-    if ((!snl1_valid && !snl2_valid) ||
+    if ((!snl1_valid && !snl2_valid && !ruleset_.loaded()) ||
         (snl2_ && file_size_ > 0xFFFFFFFFULL)) {
-        std::fprintf(stderr,
-                     "[SanoFrontend] invalid/incompatible lexicon header: %s\n",
+        std::fprintf(stderr, "[SanoFrontend] invalid/incompatible lexicon header: %s\n",
                      path.c_str());
         std::fclose(file_);
         file_ = nullptr;
@@ -355,8 +371,7 @@ bool SanoFrontend::load_lexicon(
                             language.begin());
     language_.assign(language.data(), language_size);
     if (!language_.empty() && language_ != config.language) {
-        std::fprintf(stderr,
-                     "[SanoFrontend] lexicon language=%s model language=%s\n",
+        std::fprintf(stderr, "[SanoFrontend] lexicon language=%s model language=%s\n",
                      language_.c_str(), config.language.c_str());
         std::fclose(file_);
         file_ = nullptr;
@@ -368,13 +383,6 @@ bool SanoFrontend::load_lexicon(
     // language, exact file size, and that all indexed sections fit in it.
     word_scratch_.reserve(max_word_bytes_);
     block_scratch_.reserve(snl2_ ? (3 + 255 + 255) * 16 : 0);
-
-    std::fprintf(stderr,
-                 "[SanoFrontend] loaded %s entries=%u buckets=%u language=%s\n",
-                 snl2_ ? "SNL2" : "SNL1",
-                 static_cast<unsigned>(entry_count_),
-                 static_cast<unsigned>(bucket_count_),
-                 language_.c_str());
     return true;
 }
 
@@ -390,6 +398,12 @@ bool SanoFrontend::lookup(
         word = normalized_word;
     }
     if (word.size() > max_word_bytes_) return false;
+
+    if (ruleset_.loaded()) {
+        std::string key(word);
+        for (char& value : key) value = ascii_lower(value);
+        return ruleset_.lookup(key, ids);
+    }
 
     const uint64_t raw_hash = hash_word(word);
     const uint64_t hash = snl2_ || raw_hash != 0 ? raw_hash : 1;
@@ -936,8 +950,7 @@ SanoFrontendResult SanoFrontend::process(
     const size_t framed_size = pad ? 3 + result.phoneme_ids.size() * 2
                                    : 2 + result.phoneme_ids.size();
     if (framed_size > static_cast<size_t>(config.duration_max_tokens)) {
-        std::fprintf(stderr,
-                     "[SanoFrontend] token budget exceeded: %zu > %d\n",
+        std::fprintf(stderr, "[SanoFrontend] token budget exceeded: %zu > %d\n",
                      framed_size, config.duration_max_tokens);
         return result;
     }

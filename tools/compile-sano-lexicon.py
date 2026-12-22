@@ -34,8 +34,8 @@ from sano_common import (
     espeak_voice_candidates,
     normalize_language,
     read_cmd2_words,
+    set_manifest_lexicon,
 )
-from v2_common import canonical_json
 from sano_g2p import alphabet_characters, phonetic_units
 
 
@@ -551,7 +551,8 @@ def main(argv: list[str] | None = None) -> int:
         "--format", "-format", choices=("snl1", "snl2"), default="snl2",
         help="lexicon format to emit (default: snl2)",
     )
-    parser.add_argument("--manifest", type=Path)
+    parser.add_argument("--manifest", type=Path,
+                        help="voice manifest.json whose \"lexicon\" section to set")
     parser.add_argument("--jobs", type=int, default=1)
     parser.add_argument("--load-factor", type=float, default=0.65)
     parser.add_argument("--expected-map-hash")
@@ -594,19 +595,19 @@ def main(argv: list[str] | None = None) -> int:
     units = phonetic_units(language, id_map, words)
     entries.extend(units)
     if args.format == "snl2":
-        bucket_count, block_count, blob_bytes = write_snl2(
+        bucket_count, _, _ = write_snl2(
             entries, args.output, language, frontend_hash
         )
     else:
-        bucket_count, blob_bytes = write_snl1(
+        bucket_count, _ = write_snl1(
             entries, args.output, language, frontend_hash, args.load_factor
         )
-        block_count = 0
 
-    manifest_path = args.manifest or args.output.with_suffix(".manifest.json")
-    manifest = {
-        "format": f"sanotts_{args.format}_manifest_v1",
-        "frontend": "sanotts",
+    lexicon = {
+        "file": args.output.name,
+        "format": f"sanotts_{args.format}",
+        "size_bytes": args.output.stat().st_size,
+        "sha256": hashlib.sha256(args.output.read_bytes()).hexdigest(),
         "language": language,
         "espeak_voice": espeak_voice,
         "resolved_espeak_voice": backend.language,
@@ -614,23 +615,14 @@ def main(argv: list[str] | None = None) -> int:
         "entry_count": len(entries),
         "source_word_count": len(words),
         "phonetic_unit_count": len(units),
-        "bucket_count": bucket_count,
-        "block_count": block_count,
-        "load_factor": len(entries) / bucket_count,
-        "blob_bytes": blob_bytes,
-        "file_bytes": args.output.stat().st_size,
         "skipped_words": skipped,
         "missing_phoneme_symbols": {
             f"U+{ord(symbol):04X}": count
             for symbol, count in sorted(missing.items())
         },
-        "lookup": "fnv1a64_bounded_buckets" if args.format == "snl2"
-        else "fnv1a64_open_addressing",
-        "raw_word_phoneme_ids": True,
-        "piper_framing_at_runtime": True,
     }
-    manifest_path.parent.mkdir(parents=True, exist_ok=True)
-    manifest_path.write_bytes(canonical_json(manifest))
+    if args.manifest:
+        set_manifest_lexicon(args.manifest, lexicon)
     print(
         f"wrote {len(entries)} {args.format.upper()} entries to {args.output} "
         f"({bucket_count} buckets, load={len(entries) / bucket_count:.3f}, "

@@ -14,14 +14,6 @@ set(GGML_CUDA OFF CACHE BOOL "" FORCE)
 set(GGML_METAL OFF CACHE BOOL "" FORCE)
 set(GGML_VULKAN OFF CACHE BOOL "" FORCE)
 option(LOW_MEMORY_DEVICE "Enable compile-time low-memory defaults for edge devices" OFF)
-option(INFLECT_SANO_CHUNK_REUSE "Reuse exact Sano decoder overlap results" ON)
-set(INFLECT_SANO_CHUNK_CACHE_BYTES "262144" CACHE STRING "Maximum Sano overlap cache payload bytes")
-if(INFLECT_SANO_CHUNK_REUSE)
-    add_compile_definitions(INFLECT_SANO_CHUNK_REUSE=1)
-else()
-    add_compile_definitions(INFLECT_SANO_CHUNK_REUSE=0)
-endif()
-add_compile_definitions(INFLECT_SANO_CHUNK_CACHE_BYTES=${INFLECT_SANO_CHUNK_CACHE_BYTES})
 option(INFLECT_PROFILE_ACOUSTIC_OPS
        "Enable profiling-only acoustic operator instrumentation"
        OFF)
@@ -67,10 +59,12 @@ set(TTS_SOURCES
     src/vocoder_model.cpp
     src/text_frontend.cpp
     src/sano_frontend.cpp
+    src/ruleset_lexicon.cpp
     src/sano_model.cpp
     src/sano_dsp.cpp
     src/model_discovery.cpp
     src/sano_piper_decoder.cpp
+    src/sano_conv.cpp
     src/v2_symbols.cpp
     src/v2_frontend.cpp
     src/v2_model.cpp
@@ -177,6 +171,7 @@ if(BUILD_TESTING)
     add_executable(test-sano-frontend
         tests/test_sano_frontend.cpp
         src/sano_frontend.cpp
+        src/ruleset_lexicon.cpp
         src/v2_frontend.cpp
         src/v2_symbols.cpp
     )
@@ -184,6 +179,19 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/src
     )
     add_test(NAME sano-frontend COMMAND test-sano-frontend)
+
+    # test-ruleset-lexicon SOURCE RULESET: every word of an SNL2/ALX2 lexicon.
+    add_executable(test-ruleset-lexicon
+        tests/test_ruleset_lexicon.cpp
+        src/atom_frontend.cpp
+        src/sano_frontend.cpp
+        src/ruleset_lexicon.cpp
+        src/v2_frontend.cpp
+        src/v2_symbols.cpp
+    )
+    target_include_directories(test-ruleset-lexicon PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
 
     add_executable(test-sano-rounding
         tests/test_sano_rounding.cpp

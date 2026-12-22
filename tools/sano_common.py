@@ -25,6 +25,14 @@ SNL2_HEADER_SIZE = SNL2_HEADER.size
 SNL2_MAGIC = b"SNL2"
 
 
+def set_manifest_lexicon(path: Path, lexicon: dict) -> None:
+    """Sets the "lexicon" section of a voice's manifest.json; lexicons have
+    no manifests of their own."""
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    manifest["lexicon"] = lexicon
+    path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
 def load_phoneme_config(path: Path) -> tuple[dict, dict[str, int]]:
     payload = json.loads(path.read_text(encoding="utf-8"))
     if payload.get("phoneme_type", "espeak") not in (None, "espeak"):

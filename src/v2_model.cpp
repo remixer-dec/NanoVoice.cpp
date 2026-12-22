@@ -442,6 +442,8 @@ bool V2Model::validate_tensor(const std::string& name) const {
 }
 
 bool V2Model::configure_architecture(ModelLoader& loader) {
+    // Later stages load from the same file, after its metadata was dropped.
+    if (upsample_initial_channels_ > 0) return true;
     static constexpr const char* required_metadata[] = {
         "general.architecture", "inflect.v2.symbol_hash",
         "inflect.v2.sample_rate", "inflect.v2.inter_channels",

@@ -2,7 +2,6 @@
 #include "inflect-nano.h"
 #include "memory_trace.h"
 #include "vocoder_quant_math.h"
-#include "sano_chunk_reuse.h"
 #include "../ggml/include/ggml-cpu.h"
 #include <cmath>
 #include <cctype>
@@ -736,11 +735,10 @@ static void conv_epilogue_strip(float* values, int count, int64_t time,
 }
 
 static void conv_epilogue_range(ggml_tensor* dst, const VocoderConvEpilogue& p,
-                                int ith, int nth, bool split_time,
-                                int64_t range_first = -1, int64_t range_last = -1) {
+                                int ith, int nth, bool split_time) {
     if (!has_conv_epilogue(p)) return;
-    const int64_t first_t = range_first >= 0 ? range_first : (split_time ? dst->ne[0] * ith / nth : 0);
-    const int64_t last_t = range_last >= 0 ? range_last : (split_time ? dst->ne[0] * (ith + 1) / nth : dst->ne[0]);
+    const int64_t first_t = split_time ? dst->ne[0] * ith / nth : 0;
+    const int64_t last_t = split_time ? dst->ne[0] * (ith + 1) / nth : dst->ne[0];
     const int64_t first_c = split_time ? 0 : dst->ne[1] * ith / nth;
     const int64_t last_c = split_time ? dst->ne[1] : dst->ne[1] * (ith + 1) / nth;
     for (int64_t b = 0; b < dst->ne[2]; ++b) {
@@ -1713,9 +1711,7 @@ static bool quant_conv1d_packed_op(
     const VocoderQuantConv1dOpData* p,
     const ggml_tensor* x,
     const ggml_tensor* weight,
-    const ggml_tensor* bias,
-    int64_t range_first = -1,
-    int64_t range_last = -1
+    const ggml_tensor* bias
 ) {
     const int64_t T = dst->ne[0];
     const int64_t out_ch = dst->ne[1];
@@ -1740,8 +1736,8 @@ static bool quant_conv1d_packed_op(
     const bool use_q4_dot =
         weight->type == GGML_TYPE_Q4_0 &&
         runtime_has_s8_dot_blocks_32();
-    const int64_t time_start = range_first >= 0 ? range_first : (T * ith) / nth;
-    const int64_t time_end = range_last >= 0 ? range_last : (T * (ith + 1)) / nth;
+    const int64_t time_start = (T * ith) / nth;
+    const int64_t time_end = (T * (ith + 1)) / nth;
     if (time_start == time_end) return true;
     // A short worker slice never uses the rest of a configured tile. In the
     // 34-frame pre-convolution this halves the largest internal allocation.
@@ -2357,13 +2353,11 @@ static bool quant_conv1d_resblock_im2col_op(
     return true;
 }
 
-static void quant_conv1d_range_op(
+static void quant_conv1d_op(
     ggml_tensor* dst,
     int ith,
     int nth,
-    void* userdata,
-    int64_t range_first = -1,
-    int64_t range_last = -1
+    void* userdata
 ) {
     const uint32_t op_start_ms = now_ms();
     const auto* p = static_cast<const VocoderQuantConv1dOpData*>(userdata);
@@ -2389,11 +2383,11 @@ static void quant_conv1d_range_op(
 
 #if defined(LOW_MEMORY_DEVICE)
     if (quant_conv1d_packed_op(
-            dst, ith, nth, p, x, weight, bias, range_first, range_last)) {
+            dst, ith, nth, p, x, weight, bias)) {
         if (weight->type != GGML_TYPE_Q4_0 || !runtime_has_s8_dot_blocks_32())
-            conv_epilogue_range(dst, p->epilogue, ith, nth, true, range_first, range_last);
-        const int64_t first = range_first >= 0 ? range_first : T * ith / nth;
-        const int64_t last = range_last >= 0 ? range_last : T * (ith + 1) / nth;
+            conv_epilogue_range(dst, p->epilogue, ith, nth, true);
+        const int64_t first = T * ith / nth;
+        const int64_t last = T * (ith + 1) / nth;
         const uint64_t outputs =
             static_cast<uint64_t>(last - first) * out_ch *
             static_cast<uint64_t>(batch);
@@ -2408,7 +2402,6 @@ static void quant_conv1d_range_op(
             macs);
         return;
     }
-    if (p->reuse) p->reuse->packed_failed.store(true, std::memory_order_relaxed);
 #endif
 
     if (p->input_negative_slope < 0.0f && p->stride == 1 &&
@@ -2459,8 +2452,8 @@ static void quant_conv1d_range_op(
 
     const int64_t o_start = 0;
     const int64_t o_end = out_ch;
-    const int64_t t_start = range_first >= 0 ? range_first : T * ith / nth;
-    const int64_t t_end = range_last >= 0 ? range_last : T * (ith + 1) / nth;
+    const int64_t t_start = T * ith / nth;
+    const int64_t t_end = T * (ith + 1) / nth;
     for (int64_t o = o_start; o < o_end; o++) {
         const char* row_ptr = static_cast<const char*>(weight->data) + o * weight->nb[1];
         traits->to_float(row_ptr, weight_row.data(), weight->ne[0]);
@@ -2507,38 +2500,10 @@ static void quant_conv1d_range_op(
             }
         }
     }
-    conv_epilogue_range(dst, p->epilogue, ith, nth, true, range_first, range_last);
+    conv_epilogue_range(dst, p->epilogue, ith, nth, true);
     const uint64_t outputs = (uint64_t)(o_end - o_start) * (uint64_t)(t_end - t_start) * (uint64_t)batch;
     const uint64_t macs = outputs * (uint64_t)p->kernel_size * (uint64_t)in_ch;
     vocode_profile_add_conv1d(p->profile_label, now_ms() - op_start_ms, outputs, macs);
-}
-
-static void quant_conv1d_op(ggml_tensor* dst, int ith, int nth, void* userdata) {
-    const auto* p = static_cast<const VocoderQuantConv1dOpData*>(userdata);
-    auto* reuse = p->reuse;
-    if (!reuse) {
-        quant_conv1d_range_op(dst, ith, nth, userdata);
-        return;
-    }
-    GGML_ASSERT(dst->ne[2] == 1 && dst->nb[0] == sizeof(float));
-    const int64_t cached = reuse->read_last - reuse->read_first;
-    const int64_t copy_first = reuse->read_first + cached * ith / nth;
-    const int64_t copy_last = reuse->read_first + cached * (ith + 1) / nth;
-    reuse->restore(dst, copy_first, copy_last);
-    reuse->capture(dst, copy_first, copy_last);
-
-    // Balance the uncached positions across both cores. Merely skipping the
-    // prefix on core 0 would leave core 1 doing its original amount of work.
-    const int64_t pending = dst->ne[0] - cached;
-    const int64_t first = pending * ith / nth;
-    const int64_t last = pending * (ith + 1) / nth;
-    auto compute = [&](int64_t begin, int64_t end) {
-        if (begin >= end) return;
-        quant_conv1d_range_op(dst, ith, nth, userdata, begin, end);
-        reuse->capture(dst, begin, end);
-    };
-    compute(first, std::min(last, reuse->read_first));
-    compute(std::max(first, reuse->read_first) + cached, last + cached);
 }
 
 static ggml_tensor* add_channel_bias(ggml_context* gctx, ggml_tensor* x, ggml_tensor* bias) {
@@ -3544,7 +3509,6 @@ struct Q4WeightCache::Impl {
     std::vector<Entry> entries;
     size_t budget = 0;
     size_t bytes = 0;
-    size_t hits = 0;
 };
 
 Q4WeightCache::Q4WeightCache(size_t budget)
@@ -3560,14 +3524,9 @@ Q4WeightCache::~Q4WeightCache() {
 
 void Q4WeightCache::clear() {
     if (!impl_) return;
-    if (impl_->bytes) {
-        std::fprintf(stderr, "[SanoQ4Cache] tensors=%zu bytes=%zu reuse_hits=%zu\n",
-                     impl_->entries.size(), impl_->bytes, impl_->hits);
-    }
     for (const auto& entry : impl_->entries) runtime_free_scratch(entry.allocation);
     impl_->entries.clear();
     impl_->bytes = 0;
-    impl_->hits = 0;
 }
 
 void Q4WeightCache::get(const ggml_tensor* weight, const int8_t*& values, const float*& scales) {
@@ -3580,7 +3539,6 @@ void Q4WeightCache::get(const ggml_tensor* weight, const int8_t*& values, const 
         if (entry.tensor == weight) {
             values = entry.values;
             scales = entry.scales;
-            ++impl_->hits;
             return;
         }
     }
@@ -3665,6 +3623,10 @@ void set_probe(Probe probe, void* user) {
     probe_fn = probe;
     probe_user = user;
     if (!probe) probe_sites.clear();
+}
+bool probing() { return probe_fn != nullptr; }
+void report_probe(const std::string& weight_name, const float* rows, size_t count) {
+    if (probe_fn) probe_fn(("x:" + weight_name).c_str(), rows, count, probe_user);
 }
 
 ggml_tensor* conv1d(
@@ -4279,6 +4241,8 @@ ggml_cgraph* VocoderModel::build_vocoder_graph(
         debug_outputs.push_back(out);
     };
 
+    ggml_cgraph* graph = ggml_new_graph_custom(gctx, 1536, false);
+
     // ── Conv pre ────────────────────────────────────────────────────
     // GGML conv_1d expects input [T, in_ch, B] and weight [K, in_ch, out_ch]
     // Our mel is [n_mels, n_frames, 1] → need to permute to [n_frames, n_mels, 1]
@@ -4328,6 +4292,9 @@ ggml_cgraph* VocoderModel::build_vocoder_graph(
             } else {
                 xs = ggml_add(gctx, xs, rb_out);
             }
+            // Expanding only the last bank would run the banks backwards and
+            // hold the intermediates of each until the first one's sum exists.
+            ggml_build_forward_expand(graph, xs);
         }
         x = capture_debug ? ggml_scale(gctx, xs, 1.0f / active_res) : xs;
         capture("vocoder_resblock_avg_" + std::to_string(i), x);
@@ -4350,7 +4317,6 @@ ggml_cgraph* VocoderModel::build_vocoder_graph(
     capture("vocoder_tanh", x);
 
     // ── Build graph ─────────────────────────────────────────────────
-    ggml_cgraph* graph = ggml_new_graph_custom(gctx, 1536, false);
     for (ggml_tensor* out : debug_outputs) {
         ggml_build_forward_expand(graph, out);
     }
@@ -4362,6 +4328,18 @@ ggml_cgraph* VocoderModel::build_vocoder_graph(
 }
 
 #if defined(LOW_MEMORY_DEVICE)
+// A vector that does not fit aborts the device, and some firmware builds have
+// no exceptions to catch, so large ones are checked first.
+static bool vector_fits(size_t values, const char* label) {
+    void* volatile probe = std::malloc(values * sizeof(float)); // volatile: not optimized out
+    const bool fits = probe != nullptr;
+    std::free(probe);
+    if (!fits) {
+        std::fprintf(stderr, "[VocoderModel] staged %s: no memory for %zu values\n", label, values);
+    }
+    return fits;
+}
+
 static std::vector<float> execute_vocoder_stage_graph(
     ggml_context* gctx,
     ggml_cgraph* graph,
@@ -4401,6 +4379,10 @@ static std::vector<float> execute_vocoder_stage_graph(
         return {};
     }
 
+    if (!vector_fits(static_cast<size_t>(ggml_nelements(output)), label)) {
+        ggml_gallocr_free(allocr);
+        return {};
+    }
     std::vector<float> result(
         static_cast<size_t>(ggml_nelements(output)));
     ggml_backend_tensor_get(
@@ -4530,6 +4512,7 @@ ggml_cgraph* VocoderModel::build_upsample_stage_graph(
     x = inflect_conv_transpose1d(ctx, weights_.ups_w[stage], x, kernel, rate,
         (kernel - rate) / 2, quant_conv_transpose_ops_, "upsample", up_finish);
 
+    ggml_cgraph* graph = ggml_new_graph_custom(ctx, 512, false);
     ggml_tensor* sum = nullptr;
     for (int branch = 0; branch < active_res; ++branch) {
         VocoderConvEpilogue finish;
@@ -4537,13 +4520,32 @@ ggml_cgraph* VocoderModel::build_upsample_stage_graph(
         if (branch + 1 == active_res) finish.output_scale = 1.0f / active_res;
         sum = build_resblock(ctx, x, weights_.resblocks[stage * n_res + branch],
             config_.resblock_kernel_sizes[branch], active_depth, finish);
+        ggml_build_forward_expand(graph, sum); // branch by branch, as in build_vocoder_graph
     }
     output = sum;
     ggml_set_name(output, "vocoder_staged_upsample");
     ggml_set_output(output);
-    ggml_cgraph* graph = ggml_new_graph_custom(ctx, 512, false);
-    ggml_build_forward_expand(graph, output);
     return graph;
+}
+
+// Input frames a stage needs on each side of a core so that its output is exact
+// for the core and output_halo more frames.
+int VocoderModel::upsample_halo(int stage, int output_halo) const {
+    int radius = 0;
+    const int n_res = static_cast<int>(config_.resblock_kernel_sizes.size());
+    for (int branch = 0; branch < std::min(n_res, 3); ++branch) {
+        const int kernel = config_.resblock_kernel_sizes[branch];
+        int branch_radius = 0;
+        for (int depth = 0; depth < 3; ++depth) {
+            const auto& dilations = config_.resblock_dilation_sizes[
+                depth % config_.resblock_dilation_sizes.size()];
+            branch_radius += ((kernel - 1) / 2) * (dilations[depth] + 1);
+        }
+        radius = std::max(radius, branch_radius);
+    }
+    const int rate = config_.upsample_rates[stage];
+    const int kernel = config_.upsample_kernel_sizes[stage];
+    return (output_halo + radius + kernel + rate - 1) / rate + 1;
 }
 
 std::vector<float> VocoderModel::run_upsample_stage(
@@ -4553,7 +4555,6 @@ std::vector<float> VocoderModel::run_upsample_stage(
     ggml_backend_t backend
 ) {
     const int n_ups = static_cast<int>(config_.upsample_rates.size());
-    const int n_res = static_cast<int>(config_.resblock_kernel_sizes.size());
     if (stage < 0 || stage >= n_ups || input_frames <= 0) return {};
     const int input_channels = config_.upsample_initial_channel >> stage;
     const int output_channels = config_.upsample_initial_channel >> (stage + 1);
@@ -4570,25 +4571,14 @@ std::vector<float> VocoderModel::run_upsample_stage(
 
     static constexpr int core_frames[] = {32, 64, 128, 256};
     const int core = core_frames[std::min(stage, 3)];
-    int output_radius = 0;
-    for (int branch = 0; branch < std::min(n_res, 3); ++branch) {
-        const int kernel = config_.resblock_kernel_sizes[branch];
-        int branch_radius = 0;
-        for (int depth = 0; depth < 3; ++depth) {
-            const auto& dilations = config_.resblock_dilation_sizes[
-                depth % config_.resblock_dilation_sizes.size()];
-            branch_radius += ((kernel - 1) / 2) * (dilations[depth] + 1);
-        }
-        output_radius = std::max(output_radius, branch_radius);
-    }
-
     const int rate = config_.upsample_rates[stage];
-    const int kernel = config_.upsample_kernel_sizes[stage];
-    const int input_halo = (output_radius + kernel + rate - 1) / rate + 1;
+    const int input_halo = upsample_halo(stage, 0);
     const int output_frames = input_frames * rate;
-    std::vector<float> output(static_cast<size_t>(output_frames) * output_channels);
-    VocoderWindowGraph window;
     const std::string label = "upsample_" + std::to_string(stage);
+    const size_t output_values = static_cast<size_t>(output_frames) * output_channels;
+    if (!vector_fits(output_values, label.c_str())) return {};
+    std::vector<float> output(output_values);
+    VocoderWindowGraph window;
     const uint32_t started_at = now_ms();
     int chunk_count = 0;
     for (int core_start = 0; core_start < input_frames;) {
@@ -4755,6 +4745,13 @@ std::vector<float> VocoderModel::run_post_stage(
     return output;
 }
 
+// Decodes in two levels, so that peak memory does not grow with the utterance:
+// - Segments of latent frames run conv_pre and stage 0, whose weights are most
+//   of the decoder. The weights are read again for each segment.
+// - Windows of stage 0's output run the later stages and conv_post, whose
+//   weights are small enough to stay loaded together. Their full outputs are
+//   not: each stage would need 3.4 MB for 1.8 s of Inflect-Micro audio.
+// Both carry a halo covering the receptive field, so the seams are exact.
 bool VocoderModel::vocode_staged(
     const std::string& model_path,
     const std::vector<float>& mel,
@@ -4770,74 +4767,114 @@ bool VocoderModel::vocode_staged(
             static_cast<size_t>(n_mels) * n_frames) {
         return false;
     }
+    ModelLoader loader;
+    if (!loader.open(model_path)) return false;
+    loader.drop_metadata();
+
+    constexpr int segment_frames = 192;
+    constexpr int conv_radius = 3; // conv_pre and conv_post, k=7
+    const int n_ups = static_cast<int>(config_.upsample_rates.size());
+    int late_halo = conv_radius;
+    for (int stage = n_ups - 1; stage > 0; --stage) late_halo = upsample_halo(stage, late_halo);
+    const int halo = upsample_halo(0, late_halo) + conv_radius;
+
+    for (int start = 0; start < n_frames;) {
+        int end = std::min(n_frames, start + segment_frames);
+        const int input_start = std::max(0, start - halo);
+        const int input_end = std::min(n_frames, end + halo);
+        if (input_end == n_frames) end = n_frames; // the tail is exact too
+        std::vector<float> slice; // only when the utterance is split
+        if (input_end - input_start < n_frames) {
+            slice.assign(mel.begin() + static_cast<size_t>(input_start) * n_mels,
+                         mel.begin() + static_cast<size_t>(input_end) * n_mels);
+        }
+        if (!decode_segment(loader, slice.empty() ? mel : slice, input_end - input_start,
+                            start - input_start, end - input_start,
+                            late_halo, backend, callback)) return false;
+        start = end;
+    }
+    runtime_trace_heap("v2 staged decode complete");
+    return true;
+}
+
+// Emits the audio of latent frames [keep_start, keep_end).
+bool VocoderModel::decode_segment(
+    ModelLoader& loader,
+    const std::vector<float>& latent,
+    int n_frames,
+    int keep_start,
+    int keep_end,
+    int late_halo,
+    ggml_backend_t backend,
+    const AudioCallback& callback
+) {
     const std::string root =
-        config_.tensor_prefix.empty()
-            ? std::string()
-            : config_.tensor_prefix + ".";
-
-    std::unique_ptr<ModelLoader> loader =
-        std::make_unique<ModelLoader>();
-    if (!loader->load_selected(
-            model_path, {root + "conv_pre."}) ||
-        !load_pre_stage(*loader)) {
-        return false;
-    }
-    std::vector<float> current =
-        run_pre_stage(mel, n_mels, n_frames, backend);
-    loader->release_selected();
-    mem_release_to_os();
-    runtime_trace_heap("v2 staged pre released");
-    if (current.empty()) {
-        return false;
-    }
-
-    int current_frames = n_frames;
-    const int n_ups =
-        static_cast<int>(config_.upsample_rates.size());
-    const int n_res =
-        static_cast<int>(config_.resblock_kernel_sizes.size());
-    for (int stage = 0; stage < n_ups; ++stage) {
-        std::vector<std::string> prefixes = {
-            root + "ups." + std::to_string(stage) + ".",
-        };
+        config_.tensor_prefix.empty() ? std::string() : config_.tensor_prefix + ".";
+    const int n_ups = static_cast<int>(config_.upsample_rates.size());
+    const int n_res = static_cast<int>(config_.resblock_kernel_sizes.size());
+    const auto add_stage = [&](std::vector<std::string>& prefixes, int stage) {
+        prefixes.push_back(root + "ups." + std::to_string(stage) + ".");
         for (int branch = 0; branch < n_res; ++branch) {
-            prefixes.push_back(
-                root + "resblocks." +
-                std::to_string(stage * n_res + branch) + ".");
+            prefixes.push_back(root + "resblocks." +
+                               std::to_string(stage * n_res + branch) + ".");
         }
-        if (!loader->select(prefixes) ||
-            !load_upsample_stage(*loader, stage)) {
-            return false;
-        }
-        std::vector<float> next =
-            run_upsample_stage(
-                current, current_frames, stage, backend);
-        loader->release_selected();
-        mem_release_to_os();
-        runtime_trace_heap(
-            ("v2 staged upsample " +
-             std::to_string(stage) +
-             " released").c_str());
-        if (next.empty()) {
-            return false;
-        }
-        current = std::move(next);
-        current_frames *= config_.upsample_rates[stage];
+    };
+
+    if (!loader.select({root + "conv_pre."}) || !load_pre_stage(loader)) return false;
+    std::vector<float> current = run_pre_stage(latent, config_.num_mels, n_frames, backend);
+    if (current.empty()) return false;
+
+    std::vector<std::string> prefixes;
+    add_stage(prefixes, 0);
+    if (!loader.select(prefixes) || !load_upsample_stage(loader, 0)) return false;
+    current = run_upsample_stage(current, n_frames, 0, backend);
+    loader.release_selected();
+    mem_release_to_os();
+    runtime_trace_heap("v2 staged upsample 0 released");
+    if (current.empty()) return false;
+
+    prefixes = {root + "conv_post."};
+    for (int stage = 1; stage < n_ups; ++stage) add_stage(prefixes, stage);
+    if (!loader.select(prefixes) || !load_post_stage(loader)) return false;
+    for (int stage = 1; stage < n_ups; ++stage) {
+        if (!load_upsample_stage(loader, stage)) return false;
     }
 
-    if (!loader->select({root + "conv_post."}) ||
-        !load_post_stage(*loader)) {
-        return false;
+    const int rate = config_.upsample_rates[0];
+    const int frames = n_frames * rate;
+    const int channels = config_.upsample_initial_channel >> 1;
+    const int samples_per_frame = total_upsample() / rate;
+    constexpr int core = 128;
+    const int last = keep_end * rate;
+    std::vector<float> window;
+    for (int start = keep_start * rate; start < last;) {
+        runtime_cooperate();
+        if (runtime_cancelled()) return false;
+        int end = std::min(last, start + core);
+        const int input_start = std::max(0, start - late_halo);
+        const int input_end = std::min(frames, end + late_halo);
+        if (input_end == frames) end = last;
+        int window_frames = input_end - input_start;
+        if (!vector_fits(static_cast<size_t>(window_frames) * channels, "window")) return false;
+        window.resize(static_cast<size_t>(window_frames) * channels);
+        for (int channel = 0; channel < channels; ++channel) {
+            std::copy_n(current.data() + static_cast<size_t>(channel) * frames + input_start,
+                        window_frames,
+                        window.data() + static_cast<size_t>(channel) * window_frames);
+        }
+        for (int stage = 1; stage < n_ups; ++stage) {
+            window = run_upsample_stage(window, window_frames, stage, backend);
+            if (window.empty()) return false;
+            window_frames *= config_.upsample_rates[stage];
+        }
+        const std::vector<float> audio = run_post_stage(window, window_frames, backend);
+        if (audio.empty()) return false;
+        callback(audio.data() + static_cast<size_t>(start - input_start) * samples_per_frame,
+                 static_cast<size_t>(end - start) * samples_per_frame);
+        start = end;
     }
-    std::vector<float> audio =
-        run_post_stage(current, current_frames, backend);
-    loader->release_selected();
+    loader.release_selected();
     mem_release_to_os();
-    runtime_trace_heap("v2 staged post released");
-    if (audio.empty()) {
-        return false;
-    }
-    callback(audio.data(), audio.size());
     return true;
 }
 #endif
@@ -4859,7 +4896,8 @@ std::vector<float> VocoderModel::vocode(
 
     // Create graph context
 #if defined(LOW_MEMORY_DEVICE)
-    size_t gctx_size = 480 * 1024;
+    // The largest graph (F16 weights) takes 390 KB with 64-bit pointers.
+    size_t gctx_size = (sizeof(void*) == 4 ? 288 : 480) * 1024;
 #else
     size_t gctx_size = 1024 * 1024;
 #endif
@@ -5091,7 +5129,7 @@ void VocoderModel::vocode_streaming(
             callback(audio.data(), audio.size());
             return;
         }
-        const int hop = chunk_frames - overlap;
+        int hop = chunk_frames - overlap;
         const int upsample = total_upsample();
         std::vector<float> mel_chunk;
         mel_chunk.reserve(n_mels * chunk_frames);
@@ -5123,6 +5161,21 @@ void VocoderModel::vocode_streaming(
                 mel_chunk, n_mels, chunk_len, backend);
             if (runtime_cancelled()) {
                 return;
+            }
+            if (audio_chunk.empty()) {
+                // The graph did not fit: retry this chunk at half the size,
+                // as V2 does, while chunks still outlast their overlap.
+                if (chunk_frames / 2 <= overlap) {
+                    fprintf(stderr, "[VocoderModel] V1 vocoder allocation "
+                                    "failed at minimum chunk size\n");
+                    return;
+                }
+                chunk_frames /= 2;
+                hop = chunk_frames - overlap;
+                start -= hop; // the loop's += hop redoes this chunk
+                fprintf(stderr, "[VocoderModel] retrying V1 vocoder "
+                                "chunk_frames=%d\n", chunk_frames);
+                continue;
             }
             const int discard_start =
                 start > 0 ? overlap * upsample / 2 : 0;

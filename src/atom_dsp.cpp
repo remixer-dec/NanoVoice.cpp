@@ -174,8 +174,8 @@ AtomAudio AtomDspExact::render(const AtomModel& model,const AtomFeatures& f,
         result.noise[i]=static_cast<float>(noise_wave[i]);
         result.sum[i]=static_cast<float>(harmonic[i]+noise_wave[i]);
     }
-    std::fprintf(stderr,"[Atom] harmonics_cycles=%u noise_fir_cycles=%u\n",
-                 noise_started-harmonic_started,runtime_now_cycles()-noise_started);
+    runtime_log("[Atom] harmonics_cycles=%u noise_fir_cycles=%u\n",
+                noise_started-harmonic_started,runtime_now_cycles()-noise_started);
     return result;
 }
 } // namespace inflect

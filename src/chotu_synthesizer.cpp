@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <memory>
 #include <stdexcept>
 
 namespace inflect {
@@ -13,7 +14,6 @@ bool ChotuSynthesizer::load(const std::string& model_path, const std::string& le
         model_.load(model_path);
         const uint32_t model_loaded = runtime_now_ms();
         if (!lexicon_path.empty()) frontend_.load(lexicon_path);
-        state_.reset();
         loaded_ = true;
         runtime_log("[Chotu] load model_ms=%u lexicon_ms=%u\n",
                      model_loaded - started, runtime_now_ms() - model_loaded);
@@ -27,16 +27,17 @@ bool ChotuSynthesizer::synthesize_ids(const std::vector<int32_t>& ids, int voice
     if (!loaded_ || !callback || ids.size() < 3) return false;
     try {
         ParallelScope parallel; // second core for the model's heavy loops
-        state_.reset();
-        std::vector<float> audio;
+        // ~850 KB of attention caches, held only while speaking.
+        const auto state = std::make_unique<ChotuState>();
+        state->reset();
         std::vector<int32_t> chunk;
         for (size_t pos = 0; pos < ids.size();) {
             if (runtime_cancelled()) return false;
             const size_t commit = std::min<size_t>(ChotuModel::kChunk, ids.size() - pos);
             const size_t end = std::min(ids.size(), pos + commit + ChotuModel::kLookahead);
             chunk.assign(ids.begin() + pos, ids.begin() + end);
-            audio.clear();
-            model_.step(chunk, static_cast<int>(commit), model_.voice(voice), state_, audio);
+            std::vector<float> audio;
+            model_.step(chunk, static_cast<int>(commit), model_.voice(voice), *state, audio);
             if (!audio.empty()) callback(audio.data(), audio.size());
             pos += commit;
 #if defined(LOW_MEMORY_DEVICE)

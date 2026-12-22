@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Derive lossy Sano GGUFs from the lossless F32 GGUF (nano and tiny:
-tools/convert_sano_dsp.py; Piperlite: tools/convert_sano.py --quantize f32).
+"""Derive lossy Sano GGUFs from the lossless F32 GGUF (tools/convert_sano.py
+--package ... --quantize f32).
 
 Q8_0 follows Atom and Chotu: the duration path stays F16, because exp + round
 turns its small errors into whole-frame changes (the nano duration front; the

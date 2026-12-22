@@ -1,4 +1,5 @@
 #pragma once
+#include "ruleset_lexicon.h"
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -12,7 +13,8 @@ struct AtomFrontendResult {
     std::vector<std::string> spelled_words;
 };
 // ALX2 uses SNL2's bounded hash/block layout with a distinct magic, map hash,
-// case-sensitive keys, and separate gold/silver dictionaries.
+// case-sensitive keys, and separate gold/silver dictionaries. An SNLR ruleset
+// built from it (RulesetLexicon) is read instead when given.
 class AtomFrontend {
 public:
     AtomFrontend() = default;
@@ -23,6 +25,8 @@ public:
     AtomFrontendResult process(const std::string& text) const;
     std::string normalize(const std::string& text) const;
     bool lookup(std::string_view key,std::vector<uint8_t>& ids) const;
+    // Keeps a ruleset's pages in RAM for faster lookups (RulesetLexicon).
+    bool preload_lexicon(bool enable) { return ruleset_.preload_pages(enable); }
     // Whether the lexicon spells `word` with a period ("Dr.", "Mrs.", "etc."):
     // as in Misaki, that period belongs to the word, not the sentence.
     bool abbreviation(std::string_view word) const;
@@ -32,6 +36,7 @@ public:
 private:
     std::FILE* file_ = nullptr;
     std::array<uint32_t,8> layout_{};
+    RulesetLexicon ruleset_;
     // The last few lookups: resolving one word repeats some (each hit costs
     // four seeks and reads, slow on an SD card).
     struct Recent { std::string key; bool found=false; std::vector<uint8_t> ids; };

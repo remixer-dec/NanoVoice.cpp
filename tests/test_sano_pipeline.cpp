@@ -1,4 +1,7 @@
 #include "sano_piper_decoder.h"
+#include "sano_model.h"
+#include "inference_runtime.h"
+#include "vocoder_model.h"
 #include "../ggml/include/ggml-cpu.h"
 #include "../ggml/include/gguf.h"
 
@@ -93,11 +96,13 @@ struct Fixture {
     bool quantized;
     int weights = 0;
     explicit Fixture(bool quant) : quantized(quant) {
+        config.acoustic_hidden = 12;
         config.acoustic_out_channels = 4;
         config.decoder_channels = {{8, 8, 4, 4}};
         config.post_filter_channels = 4;
         config.post_filter_layers = 2;
         config.post_filter_scale = 0.2f;
+        conv("acoustic.output", 12, 4, 1);
         conv("decoder.pre", 4, 8, 7);
         const int kernels[] = {3, 5, 7};
         for (int stage = 0; stage < 3; ++stage) {
@@ -309,56 +314,97 @@ void quantized_convolutions(ggml_backend_t backend) {
     }
     std::puts("PASS Q4 kernels: scalar oracle, cached/uncached, aligned/partial blocks, zero batches");
 }
-void tiled_tail_reuse() {
-    for (int halo : {0, 8}) {
-        for (int frames : {1, 32, 33, 34, 40, 41, 64, 65, 72, 73}) {
-            constexpr int core = 32, channels = 2, rate = 4;
-            std::vector<float> input(frames * channels);
-            for (size_t i = 0; i < input.size(); ++i) input[i] = static_cast<float>(i + 1);
-            int calls = 0;
-            auto output = inflect::sano_run_tiled(input.data(), frames, channels, channels,
-                rate, core, halo, "test.tail", [&](const float* source, int full, int offset, int count) {
-                    ++calls;
-                    require(full == frames && offset >= 0 && offset + count <= full,
-                            "tail remains within true boundaries");
-                    require(count <= core + 2 * halo, "tail reuse does not enlarge graph bound");
-                    inflect::SanoBuffer result;
-                    require(result.allocate(count * channels * rate), "tail fixture allocation");
-                    for (int c = 0; c < channels; ++c)
-                        for (int t = 0; t < count * rate; ++t)
-                            result.data()[c * count * rate + t] = source[c * full + offset + t / rate];
-                    return result;
-                });
-            require(output.size() == input.size() * rate, "tail output length");
-            for (size_t i = 0; i < output.size(); ++i)
-                require(output.data()[i] == input[i / rate], "tail output crop and channel order");
-            const int expected_calls = std::max(1, (std::max(0, frames - halo) + core - 1) / core);
-            require(calls == expected_calls, "tail computed only once");
-        }
+// Scalar float decoder over the whole sentence, straight from the definition.
+using Plane = std::vector<std::vector<double>>; // [channel][frame]
+struct Reference {
+    const inflect::ModelLoader& loader;
+    const inflect::SanoConfig& config;
+    // [out][in][kernel], from either stored layout.
+    double weight(const inflect::AtomFloats& w, const ggml_tensor* t, bool up, int in, int kernel, int o, int c, int k) const {
+        if (ggml_is_quantized(t->type)) return w[static_cast<size_t>(o) * t->ne[0] + (up ? k * in + c : c * kernel + k)];
+        return up ? w[(static_cast<size_t>(c) * t->ne[1] + o) * kernel + k] : w[(static_cast<size_t>(o) * in + c) * kernel + k];
     }
-    require(live_bytes == 0, "tail buffers released");
-    std::puts("PASS tiled tail reuse: boundary, crop, graph bound, call count");
-}
-} // namespace
+    Plane conv(const std::string& name, const Plane& x, int out, int kernel, int dilation, double slope, int up = 1) const {
+        const int in = static_cast<int>(x.size()), frames = static_cast<int>(x[0].size());
+        const ggml_tensor* t = loader.get_tensor(name + ".weight");
+        require(t != nullptr, "reference weight");
+        // The runtime pads rows without saying so: read whole rows here.
+        inflect::AtomFloats w(ggml_nelements(t)), bias;
+        if (t->type == GGML_TYPE_F32) std::memcpy(w.data(), t->data, w.size() * sizeof(float));
+        else ggml_get_type_traits(t->type)->to_float(t->data, w.data(), static_cast<int64_t>(w.size()));
+        loader.read_f32(name + ".bias", "sanotts", bias);
+        Plane y(out, std::vector<double>(static_cast<size_t>(frames) * up));
+        for (int o = 0; o < out; ++o) {
+            for (double& v : y[o]) v = bias[o];
+            for (int c = 0; c < in; ++c)
+                for (int k = 0; k < kernel; ++k) {
+                    const double value = weight(w, t, up > 1, in, kernel, o, c, k);
+                    for (int f = 0; f < frames; ++f) {
+                        const int at = up > 1 ? f * up + k - up / 2 : f - (k - kernel / 2) * dilation;
+                        if (at >= 0 && at < frames * up) y[o][at] += value * x[c][f] * (x[c][f] < 0 ? slope : 1);
+                    }
+                }
+        }
+        return y;
+    }
+    static void add(Plane& y, const Plane& x, double gain = 1) {
+        for (size_t c = 0; c < y.size(); ++c) for (size_t f = 0; f < y[c].size(); ++f) y[c][f] = y[c][f] * gain + x[c][f];
+    }
+    std::vector<double> decode(const std::vector<float>& hidden, int frames) const {
+        Plane x(config.acoustic_hidden);
+        for (size_t c = 0; c < x.size(); ++c) x[c].assign(hidden.begin() + c * frames, hidden.begin() + (c + 1) * frames);
+        x = conv("acoustic.output", x, config.acoustic_out_channels, 1, 1, 1);
+        x = conv("decoder.pre", x, config.decoder_channels[0], config.decoder_pre_kernel, 1, 1);
+        for (int stage = 0; stage < 3; ++stage) {
+            const int out = config.decoder_channels[stage + 1];
+            x = conv("decoder.up" + std::to_string(stage), x, out, config.decoder_up_kernels[stage], 1, 0.1, config.decoder_up_strides[stage]);
+            Plane sum(out, std::vector<double>(x[0].size()));
+            for (int b = 0; b < 3; ++b) {
+                if (!config.branch_enabled(stage, b)) continue;
+                const std::string root = "decoder.res" + std::to_string(stage) + ".0.blocks." + std::to_string(b);
+                Plane y1 = conv(root + ".conv1", x, out, 3 + 2 * b, 1 + b, 0.1);
+                add(y1, x);
+                Plane y = conv(root + ".conv2", y1, out, 3 + 2 * b, b == 0 ? 2 : 6 * b, 0.1);
+                add(y, y1);
+                add(sum, y);
+            }
+            for (auto& channel : sum) for (double& v : channel) v /= config.branch_count(stage);
+            x = std::move(sum);
+        }
+        Plane audio = conv("decoder.post", x, 1, config.decoder_post_kernel, 1, 0.01);
+        for (double& v : audio[0]) v = std::tanh(v);
+        if (config.post_filter_channels > 0) {
+            const int channels = config.post_filter_channels, kernel = config.post_filter_kernel;
+            x = conv("decoder.post_filter.in_conv", audio, channels, kernel, 1, 1);
+            for (int unit = 0; unit < config.post_filter_layers; ++unit) {
+                const std::string root = "decoder.post_filter.units." + std::to_string(unit);
+                inflect::AtomFloats scale;
+                loader.read_f32(root + ".scale", "sanotts", scale);
+                Plane y = conv(root + ".conv2", conv(root + ".conv1", x, channels, 3, 1 + unit, 0.1), channels, 3, 1, 0.1);
+                add(y, x, scale[0]);
+                x = std::move(y);
+            }
+            Plane y = conv("decoder.post_filter.out_conv", x, 1, kernel, 1, 1);
+            add(y, audio, config.post_filter_scale);
+            for (double& v : y[0]) v = std::tanh(v);
+            return y[0];
+        }
+        return audio[0];
+    }
+};
 
-int main() {
-    std::setvbuf(stdout, nullptr, _IONBF, 0);
-    inflect::RuntimeConfig runtime;
-    runtime.scratch_alloc = allocate;
-    runtime.scratch_free = release;
-    runtime.dot_s8_blocks_32 = dot;
-    runtime.packed_quant_time_tile = 32;
-    inflect::configure_runtime(runtime);
-    tiled_tail_reuse();
-    auto* backend = ggml_backend_cpu_init();
-    ggml_backend_cpu_set_n_threads(backend, 2);
-    {
-    inflect::SanoThreadpoolScope threadpool(backend, 2);
-    direct_convolutions(backend);
-    quantized_convolutions(backend);
-    runtime.dot_s8_scaled_blocks_32 = scaled_dot;
-    inflect::configure_runtime(runtime);
-    quantized_convolutions(backend);
+double signal_to_noise(const std::vector<double>& expected, const std::vector<float>& actual) {
+    require(expected.size() == actual.size(), "decoder length");
+    double signal = 0, noise = 0;
+    for (size_t i = 0; i < expected.size(); ++i) {
+        require(std::isfinite(actual[i]), "finite waveform");
+        signal += expected[i] * expected[i];
+        noise += (expected[i] - actual[i]) * (expected[i] - actual[i]);
+    }
+    return 10 * std::log10(signal / std::max(noise, 1e-30));
+}
+
+void decoder() {
     char path[] = "/tmp/nanovoice-test-XXXXXX";
     const int fd = mkstemp(path);
     require(fd >= 0, "temporary GGUF");
@@ -370,30 +416,87 @@ int main() {
         require(loader.open(path), "open fixture GGUF");
         require(!loader.cache_weights(1), "small cache budget falls back");
         require(loader.cache_weights(1024 * 1024), "resident weight cache");
-        inflect::SanoPiperDecoder decoder(fixture.config);
-        for (int frames : {1, 3, 33, 34, 41, 65}) {
-            std::vector<float> latent(frames * fixture.config.acoustic_out_channels);
-            for (size_t i = 0; i < latent.size(); ++i) latent[i] = number(i);
-            const auto reference = decoder.decode(loader, latent, frames, backend, false);
-            peak_bytes = live_bytes;
-            const auto actual = decoder.decode(loader, latent, frames, backend);
-            require(actual.size() == static_cast<size_t>(frames) * 256 && actual.size() == reference.size(), "decoder length");
-            float maximum = 0;
-            for (size_t i = 0; i < actual.size(); ++i) {
-                require(std::isfinite(actual[i]), "finite waveform");
-                maximum = std::max(maximum, std::abs(actual[i] - reference[i]));
+        const size_t before = live_bytes;
+        for (int mask : {7, 2}) {
+            fixture.config.decoder_branch_masks = {{7, static_cast<uint8_t>(mask), 7}};
+            inflect::SanoPiperDecoder decoder;
+            decoder.configure(fixture.config);
+            size_t peak_short = 0;
+            // Shorter than every window, both sides of a block, several blocks.
+            for (int frames : {1, 3, 33, 64, 67, 200}) {
+                std::vector<float> hidden(static_cast<size_t>(frames) * fixture.config.acoustic_hidden);
+                for (size_t i = 0; i < hidden.size(); ++i) hidden[i] = number(i) * (i % 97 < 40 ? 1 : 6);
+                require(loader.select({"acoustic.output.", "decoder."}), "select reference weights");
+                const auto expected = Reference{loader, fixture.config}.decode(hidden, frames);
+                peak_bytes = live_bytes;
+                std::vector<float> actual;
+                actual.reserve(expected.size());
+                size_t largest = 0;
+                require(decoder.decode(loader, hidden, frames, [&](const float* samples, size_t count) {
+                    actual.insert(actual.end(), samples, samples + count);
+                    largest = std::max(largest, count);
+                }), "decode");
+                const double quality = signal_to_noise(expected, actual);
+                std::printf("decoder q4=%d mask=%d frames=%d snr=%.1f dB scratch_peak=%zu\n", quantized, mask, frames, quality, peak_bytes - before);
+                require(quality > 60, "int16 pipeline vs float reference");
+                require(live_bytes == before, "decoder scratch released");
+                if (frames == 67) peak_short = peak_bytes;
+                if (frames == 200) require(peak_bytes <= peak_short + 1024, "memory does not grow with the sentence");
             }
-            require(maximum < 1e-6f, "tiled waveform vs full graph including seams and edges");
-            std::printf("PASS mixed_q4=%d frames=%d max_error=%.9g scratch_peak=%zu\n",
-                        quantized, frames, maximum, peak_bytes);
-            require(live_bytes == 0, "decoder scratch released");
+            const auto ignore = [](const float*, size_t) {};
+            fail_psram = true;
+            require(!decoder.decode(loader, std::vector<float>(36, 0.1f), 3, ignore), "allocation failure is recoverable");
+            fail_psram = false;
+            require(live_bytes == before, "failed decoder releases scratch");
         }
-        fail_psram = true;
-        require(decoder.decode(loader, std::vector<float>(12, 0.1f), 3, backend).empty(), "allocation failure is recoverable");
-        fail_psram = false;
-        require(live_bytes == 0, "failed decoder releases scratch");
     }
     require(unlink(path) == 0, "remove temporary fixture");
+    std::puts("PASS decoder: float reference, sentence edges, constant memory, allocation failure");
+}
+
+// A real voice: test-sano-pipeline MODEL.gguf
+void voice(ggml_backend_t backend, const char* model_path) {
+    inflect::ModelLoader loader;
+    inflect::SanoModel model;
+    require(loader.open(model_path) && model.configure(loader), "open voice");
+    std::vector<int32_t> ids{1, 0};
+    for (int i = 0; i < 24; ++i) { ids.push_back(14 + i * 7 % 40); ids.push_back(0); }
+    ids.push_back(2);
+    require(loader.select({"duration."}), "select durations");
+    const auto durations = model.predict_durations(loader, ids, 1, backend);
+    require(!durations.empty() && loader.select({"acoustic."}), "durations");
+    const auto front = model.predict_latent(loader, ids, durations, backend);
+    require(front.frames > 0 && loader.select({"acoustic.output.", "decoder."}), "hidden");
+    const auto expected = Reference{loader, model.config()}.decode(front.latent, front.frames);
+    inflect::SanoPiperDecoder decoder;
+    decoder.configure(model.config());
+    std::vector<float> actual;
+    require(decoder.decode(loader, front.latent, front.frames, [&](const float* samples, size_t count) {
+        actual.insert(actual.end(), samples, samples + count);
+    }), "decode");
+    std::printf("%s frames=%d snr=%.1f dB\n", model_path, front.frames, signal_to_noise(expected, actual));
+}
+} // namespace
+
+int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    inflect::RuntimeConfig runtime;
+    runtime.scratch_alloc = allocate;
+    runtime.scratch_free = release;
+    runtime.dot_s8_blocks_32 = dot;
+    runtime.packed_quant_time_tile = 32;
+    inflect::configure_runtime(runtime);
+    auto* backend = ggml_backend_cpu_init();
+    ggml_backend_cpu_set_n_threads(backend, 2);
+    {
+    inflect::InferenceThreadpoolScope threadpool(backend, 2);
+    if (argc > 1) { voice(backend, argv[1]); return 0; }
+    direct_convolutions(backend);
+    quantized_convolutions(backend);
+    runtime.dot_s8_scaled_blocks_32 = scaled_dot;
+    inflect::configure_runtime(runtime);
+    quantized_convolutions(backend);
+    decoder();
     }
     ggml_backend_free(backend);
     return 0;

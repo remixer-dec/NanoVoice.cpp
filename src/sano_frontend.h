@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ruleset_lexicon.h"
+
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -28,7 +30,8 @@ struct SanoFrontendResult {
 // Flash/file-backed Sano frontend.  SNL1 is intentionally separate
 // from IVL2: Inflect-v2 lexicons remain byte-for-byte compatible and can keep
 // using V2Frontend.  SNL1 uses a fixed open-addressed hash table for expected
-// O(1) word lookup instead of a sparse sorted scan.
+// O(1) word lookup instead of a sparse sorted scan. SNLR rulesets
+// (lexicon.nvl) are read by RulesetLexicon.
 class SanoFrontend {
 public:
     SanoFrontend() = default;
@@ -45,6 +48,8 @@ public:
         const SanoConfig& config) const;
 
     bool lookup(std::string_view word, std::vector<uint8_t>& ids) const;
+    // Keeps a ruleset's pages in RAM for faster lookups (RulesetLexicon).
+    bool preload_lexicon(bool enable) { return ruleset_.preload_pages(enable); }
     std::string normalize(const std::string& text) const;
 
     uint32_t entry_count() const { return entry_count_; }
@@ -68,6 +73,7 @@ private:
     uint16_t max_word_bytes_ = 0;
     uint16_t max_token_bytes_ = 0;
     bool snl2_ = false;
+    RulesetLexicon ruleset_;
     mutable std::vector<char> word_scratch_;
     mutable std::vector<uint8_t> block_scratch_;
 

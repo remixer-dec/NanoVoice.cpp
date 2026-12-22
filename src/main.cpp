@@ -3,7 +3,9 @@
 #include "atom_cli.h"
 #include "chotu_cli.h"
 #include "model_discovery.h"
+#include "ruleset_lexicon.h"
 #include "../ggml/include/gguf.h"
+#include <algorithm>
 #include <cstdlib>
 #include <cstdio>
 #include <cctype>
@@ -141,6 +143,12 @@ int main(int argc, char** argv) {
 
     std::vector<std::string> arg_strings(argv, argv + argc);
     if (!resolve_model_args(arg_strings)) return 1;
+    // Any family: keep an SNLR lexicon's pages in RAM (faster lookups).
+    const auto preload = std::find(arg_strings.begin(), arg_strings.end(), "--preload-lexicon");
+    if (preload != arg_strings.end()) {
+        RulesetLexicon::set_preload_default(true);
+        arg_strings.erase(preload);
+    }
     std::vector<char*> arg_pointers;
     for (std::string& arg : arg_strings) arg_pointers.push_back(arg.data());
     arg_pointers.push_back(nullptr);
@@ -392,7 +400,7 @@ int main(int argc, char** argv) {
 
     if (model_family == "sano") {
         if (sano_model_path.empty() || sano_lexicon_path.empty()) {
-            fprintf(stderr, "Sano requires --model MODEL.gguf --lexicon LEXICON.snl, or --model DIR [--voice NAME]\n");
+            fprintf(stderr, "Sano requires --model MODEL.gguf --lexicon lexicon.nvl, or --model DIR [--voice NAME]\n");
             Synthesizer::free_backend();
             return 1;
         }

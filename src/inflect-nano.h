@@ -62,15 +62,8 @@ struct RuntimeConfig {
     // Receives each synthesis log line (null: stderr), so a device can print
     // them after the timed work rather than during it.
     void (*log)(const char* line) = nullptr;
-    // Return false when this platform cannot report the requested heap.
-    bool (*scratch_memory_info)(ScratchMemoryKind kind,
-                                size_t* free_bytes, size_t* largest_block) = nullptr;
-    // Zero selects automatic sizing; a nonzero value fixes the stage-pair budget.
-    size_t sano_decoder_activation_bytes = 0;
-    unsigned sano_decoder_memory_percent = 90;
-    // Reserve for bounded graphs, graph metadata, Q4/overlap caches and workers.
-    // Audio storage is reserved separately from this configurable allowance.
-    size_t sano_decoder_workspace_bytes = 2 * 1024 * 1024;
+    // The Sano front's convolution weights kept unpacked in PSRAM; zero unpacks them each time.
+    size_t q4_weight_cache_bytes = 256 * 1024;
     bool (*cancelled)(void* user) = nullptr;
     void* cancellation_user = nullptr;
 #if defined(LOW_MEMORY_DEVICE)

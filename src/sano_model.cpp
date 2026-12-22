@@ -146,7 +146,7 @@ bool allocate_graph(
         ggml_gallocr_new(runtime_weight_buffer_type());
     if (!allocator || !ggml_gallocr_reserve(allocator, graph) ||
         !ggml_gallocr_alloc_graph(allocator, graph)) {
-        std::fprintf(stderr, "[SanoPiper] failed to allocate %s graph\n", label);
+        runtime_log("[SanoPiper] failed to allocate %s graph\n", label);
         if (allocator) {
             ggml_gallocr_free(allocator);
             allocator = nullptr;
@@ -154,8 +154,8 @@ bool allocate_graph(
         return false;
     }
     mem_trace_graph(label, ctx, allocator);
-    std::fprintf(stderr, "[SanoGraph] %s graph_bytes=%zu\n", label,
-                 ggml_gallocr_get_buffer_size(allocator, 0));
+    runtime_log("[SanoGraph] %s graph_bytes=%zu\n", label,
+                ggml_gallocr_get_buffer_size(allocator, 0));
     (void)backend;
     return true;
 }
@@ -200,9 +200,8 @@ ggml_tensor* build_residual_stack(
         if (!valid_scalar(scale) ||
             !valid_conv(conv1_w, conv1_b, hidden, hidden, kernel) ||
             !valid_conv(conv2_w, conv2_b, hidden, hidden, kernel)) {
-            std::fprintf(stderr,
-                         "[SanoPiper] invalid residual tensor group %s\n",
-                         root.c_str());
+            runtime_log("[SanoPiper] invalid residual tensor group %s\n",
+                        root.c_str());
             return nullptr;
         }
         ggml_tensor* branch = packed_conv::conv1d(
@@ -270,13 +269,13 @@ std::vector<float> read_output(
     const uint32_t started = runtime_now_ms();
     const ggml_status status = ggml_backend_graph_compute(backend, graph);
     if (status != GGML_STATUS_SUCCESS) {
-        std::fprintf(stderr, "[SanoPiper] %s graph failed: %s\n",
-                     label, ggml_status_to_string(status));
+        runtime_log("[SanoPiper] %s graph failed: %s\n",
+                    label, ggml_status_to_string(status));
         ggml_gallocr_free(allocator);
         return result;
     }
     if (output->type != GGML_TYPE_F32) {
-        std::fprintf(stderr, "[SanoPiper] %s output is not F32\n", label);
+        runtime_log("[SanoPiper] %s output is not F32\n", label);
         ggml_gallocr_free(allocator);
         return result;
     }
@@ -286,7 +285,7 @@ std::vector<float> read_output(
         result.resize(static_cast<size_t>(ggml_nelements(output)));
 #if defined(__cpp_exceptions)
     } catch (const std::bad_alloc&) {
-        std::fprintf(stderr, "[SanoMemory] %s output allocation failed\n", label);
+        runtime_log("[SanoMemory] %s output allocation failed\n", label);
         ggml_gallocr_free(allocator);
         return {};
     }
@@ -294,9 +293,9 @@ std::vector<float> read_output(
     ggml_backend_tensor_get(
         output, result.data(), 0, result.size() * sizeof(float));
     ggml_gallocr_free(allocator);
-    std::fprintf(stderr, "[SanoStage] %s values=%zu compute_copy_ms=%u\n",
-                 label, result.size(),
-                 static_cast<unsigned>(runtime_now_ms() - started));
+    runtime_log("[SanoStage] %s values=%zu compute_copy_ms=%u\n",
+                label, result.size(),
+                static_cast<unsigned>(runtime_now_ms() - started));
 #if defined(LOW_MEMORY_DEVICE)
     mem_release_to_os();
 #endif
@@ -467,7 +466,8 @@ std::vector<float> run_frame_stage(
     ggml_set_input(input);
     ggml_tensor* output = build_front_graph(
         ctx, loader, input,
-        "acoustic.frame_input_proj", "acoustic.frame_blocks.", "acoustic.output",
+        "acoustic.frame_input_proj", "acoustic.frame_blocks.",
+        config.graph == SanoGraph::Piperlite ? "" : "acoustic.output",
         hidden + 3, hidden, config.acoustic_depth, config.acoustic_kernel,
         config.acoustic_out_channels, conv_ops, "sano.acoustic.frame");
     if (!output) {
@@ -607,11 +607,9 @@ SanoFrontOutput SanoModel::predict_latent(
     const int frames = static_cast<int>(frames64);
 #if INFLECT_SANO_MAX_FRAMES > 0
     if (frames > INFLECT_SANO_MAX_FRAMES) {
-        std::fprintf(
-            stderr,
-            "[SanoPiper] acoustic frame cap exceeded: %d > %d; "
-            "split text into shorter phrases\n",
-            frames, INFLECT_SANO_MAX_FRAMES);
+        runtime_log("[SanoPiper] acoustic frame cap exceeded: %d > %d; "
+                    "split text into shorter phrases\n",
+                    frames, INFLECT_SANO_MAX_FRAMES);
         return output;
     }
 #endif
@@ -621,14 +619,15 @@ SanoFrontOutput SanoModel::predict_latent(
     if (context.empty()) return output;
     std::vector<float> latent = run_frame_stage(
         loader, config_, context, durations, frames, backend);
-    if (latent.size() != static_cast<size_t>(frames) *
-                             config_.acoustic_out_channels) {
+    const int channels = config_.graph == SanoGraph::Piperlite
+        ? config_.acoustic_hidden : config_.acoustic_out_channels;
+    if (latent.size() != static_cast<size_t>(frames) * channels) {
         return output;
     }
     output.durations = durations;
     output.latent = std::move(latent);
     output.frames = frames;
-    output.channels = config_.acoustic_out_channels;
+    output.channels = channels;
     return output;
 }
 
@@ -672,12 +671,8 @@ bool SanoModel::synthesize(
         return dsp_.render(controls.data(), front.frames, sink);
     }
 
-    std::vector<float> audio = decoder_.decode(
-        loader, std::move(front.latent), front.frames, backend);
     packed_conv::profile_log(runtime_now_ms() - started);
-    if (audio.empty()) return false;
-    sink(audio.data(), audio.size());
-    return true;
+    return decoder_.decode(loader, front.latent, front.frames, sink);
 }
 
 } // namespace inflect

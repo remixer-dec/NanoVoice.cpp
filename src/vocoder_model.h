@@ -1,5 +1,6 @@
 #pragma once
 
+#include "inflect-nano.h"
 #include "model_config.h"
 #include "model_loader.h"
 #include "../ggml/include/ggml.h"
@@ -10,7 +11,6 @@
 
 namespace inflect {
 
-struct VocoderConv1dReuse;
 
 struct ResBlockWeights {
     std::vector<ggml_tensor*> convs1_w;
@@ -72,8 +72,6 @@ struct VocoderQuantConv1dOpData {
     VocoderConvEpilogue epilogue{};
     // Negative disables input activation; nonnegative is the LeakyReLU slope.
     float input_negative_slope = -1.0f;
-    bool sano_reuse_eligible = false;
-    VocoderConv1dReuse* reuse = nullptr;
 };
 
 // Shared convolution entry points used by both the original HiFi-GAN
@@ -89,12 +87,15 @@ void profile_log(uint32_t elapsed_ms);
 // only; null disables it.
 using Probe = void (*)(const char* name, const float* x, size_t count, void* user);
 void set_probe(Probe probe, void* user);
+bool probing();
+// Rows of a convolution computed elsewhere (sano_conv.cpp).
+void report_probe(const std::string& weight_name, const float* rows, size_t count);
 
 // Scoped to graph construction and execution on one synthesis thread. Workers
 // receive immutable cache pointers in their op data; weights stay stage-local.
 class Q4WeightCache {
 public:
-    explicit Q4WeightCache(size_t budget = 256 * 1024);
+    explicit Q4WeightCache(size_t budget = runtime_config().q4_weight_cache_bytes);
     ~Q4WeightCache();
     Q4WeightCache(const Q4WeightCache&) = delete;
     Q4WeightCache& operator=(const Q4WeightCache&) = delete;
@@ -224,6 +225,17 @@ private:
         ggml_tensor*& output
     );
 
+    bool decode_segment(
+        ModelLoader& loader,
+        const std::vector<float>& latent,
+        int n_frames,
+        int keep_start,
+        int keep_end,
+        int late_halo,
+        ggml_backend_t backend,
+        const AudioCallback& callback
+    );
+    int upsample_halo(int stage, int output_halo) const;
     std::vector<float> run_pre_stage(
         const std::vector<float>& mel,
         int n_mels,

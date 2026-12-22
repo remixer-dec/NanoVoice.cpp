@@ -57,6 +57,18 @@ template<class Fn> void for_rows(int rows, Fn&& fn) {
     parallel_for(rows, [&](int r0, int r1) { for (int r = r0; r < r1; ++r) fn(r); });
 }
 
+// Frames per block for the wide layers. The first two fill the tiles
+// chotu_matrix would use for the whole step, so blocks expand few extra
+// weights; the render block's matrices are a few percent of the work.
+constexpr int kUpBlock = 64, kInnerBlock = 84, kRenderBlock = 32;
+
+// fn(first, count) over `rows` in equal blocks of at most `most`, last first.
+template<class Fn> void for_blocks(int rows, int most, Fn&& fn) {
+    const int blocks = (rows + most - 1) / most, size = (rows + blocks - 1) / blocks;
+    for (int first = (blocks - 1) * size; first >= 0; first -= size)
+        if (first < rows) fn(first, std::min(size, rows - first));
+}
+
 // Matrix input rows: `width` values of row r, rows `stride` apart.
 AtomRowLoader copy_rows(const float* x, int width, int stride) {
     return [=](int r, float* row) { std::copy_n(x + static_cast<size_t>(r) * stride, width, row); };
@@ -69,11 +81,6 @@ void layer_norm(float* x, int width, const float* gain, const float* bias) {
     for (int i = 0; i < width; ++i) var += (x[i] - mean) * (x[i] - mean);
     const float scale = 1.0f / std::sqrt(var / width + 1e-5f);
     for (int i = 0; i < width; ++i) x[i] = (x[i] - mean) * scale * gain[i] + bias[i];
-}
-Values layer_norm(const Values& x, int rows, int width, const Values& gain, const Values& bias) {
-    Values y(x);
-    for_rows(rows, [&](int r) { layer_norm(y.data() + static_cast<size_t>(r) * width, width, gain.data(), bias.data()); });
-    return y;
 }
 
 struct Attention {
@@ -561,14 +568,24 @@ void ChotuModel::load(const std::string& path) {
         twiddles_[2 * k + 1] = static_cast<float>(std::sin(2 * M_PI * k / 512));
     }
     mem_trace_heap("Chotu weights loaded");
-    std::fprintf(stderr, "[Chotu] loaded %zu matrices and %zu F32 tensors\n", matrices_.size(), weights_.size());
+    runtime_log("[Chotu] loaded %zu matrices and %zu F32 tensors\n", matrices_.size(), weights_.size());
 }
 
 void ChotuModel::step(const std::vector<int32_t>& ids, int commit, const float* voice,
                       ChotuState& state, std::vector<float>& audio) const {
+    if (ids.empty() || commit < 1 || commit > static_cast<int>(ids.size()))
+        throw std::invalid_argument("invalid Chotu chunk");
+    int committed = 0;
+    Values head = predict(ids, commit, voice, state, committed);
+    vocode(std::move(head), committed, voice, state, audio);
+    state.enc_pos += commit;
+    state.dec_pos += committed;
+    state.noise_pos += committed;
+}
+
+ChotuFloats ChotuModel::predict(const std::vector<int32_t>& ids, int commit, const float* voice,
+                                ChotuState& state, int& committed) const {
     const int rows = static_cast<int>(ids.size());
-    if (rows < 1 || commit < 1 || commit > rows) throw std::invalid_argument("invalid Chotu chunk");
-    const float* speaker = voice + 96;
 
     // ── Encoder: 4 weight-tied loops over 96 channels ──
     Values x(static_cast<size_t>(rows) * 96);
@@ -608,6 +625,9 @@ void ChotuModel::step(const std::vector<int32_t>& ids, int commit, const float* 
         probe(("enc_loop" + std::to_string(loop)).c_str(), x);
     }
 
+    Values().swap(enc_qkv);
+    Values().swap(enc_u);
+
     // ── Durations: exp of a clipped log, rounded half-to-even, at least 1 ──
     Values hidden = dense(x, rows, 96, 32, "dur.0.weight");
     for (float& v : hidden) v = silu(v);
@@ -619,7 +639,7 @@ void ChotuModel::step(const std::vector<int32_t>& ids, int commit, const float* 
         end[r] = dur[r] + (r ? end[r - 1] : 0);
     }
     { Values d(dur.begin(), dur.end()); probe("dur_frames", d); }
-    const int committed = end[commit - 1];
+    committed = end[commit - 1];
     // Only the committed frames and one lookahead frame are used. Decoder
     // rows see 4 frames ahead per loop, so those depend on at most 16 more
     // frames; later lookahead frames would be computed and discarded.
@@ -639,12 +659,13 @@ void ChotuModel::step(const std::vector<int32_t>& ids, int commit, const float* 
         row[101] = std::tanh((static_cast<float>(f) + static_cast<float>(state.dec_pos)) / 300);
     }
     probe("dec_in", dec_in);
-    const Values spk(speaker, speaker + 128);
+    const Values spk(voice + 96, voice + kVoiceWidth);
     Values spk_proj = dense(spk, 1, 128, 160, "dec.spk.weight");
     Values film = dense(spk, 1, 128, 16, "dec.film0.weight");
     for (float& v : film) v = silu(v);
     film = dense(film, 1, 16, 1280, "dec.film2.weight"); // [loop][scale/shift][160]
     Values y = dense(dec_in, frames, 102, 160, "dec.in.weight");
+    Values().swap(dec_in);
     for (int f = 0; f < frames; ++f)
         for (int c = 0; c < 160; ++c) y[f * 160 + c] += spk_proj[c];
     probe("dec_x0", y);
@@ -656,7 +677,8 @@ void ChotuModel::step(const std::vector<int32_t>& ids, int commit, const float* 
     // after the last loop, 4 more per earlier loop (their attention keys).
     auto needed = [&](int loop) { return std::min(frames, committed + 1 + 4 * (3 - loop)); };
     const auto &norm2_gain = w("dec.norm2.weight"), &norm2_bias = w("dec.norm2.bias");
-    Values qkv(static_cast<size_t>(frames) * 480), u(static_cast<size_t>(frames) * 640);
+    // The feed-forward's 640-wide middle is computed a block of frames at a time.
+    Values qkv(static_cast<size_t>(frames) * 480), u(static_cast<size_t>(std::min(frames, kUpBlock)) * 640);
     for (int loop = 0; loop < 4; ++loop) {
         const int keys = loop ? needed(loop - 1) : frames, rows_out = needed(loop);
         const float *loop_emb = dec_loop_emb.data() + loop * 160, *scale = film.data() + loop * 320,
@@ -667,32 +689,43 @@ void ChotuModel::step(const std::vector<int32_t>& ids, int commit, const float* 
             layer_norm(row, 160, norm1_gain.data(), norm1_bias.data());
             for (int c = 0; c < 160; ++c) row[c] = row[c] * (1 + scale[c]) + shift[c];
         }, qkv.data());
-        const Values a = attention(dec, qkv, keys, rows_out, committed, state.dec_pos, dec_rope,
-                                   w("dec.sink").data() + loop * 2 * 4 * 2 * 40,
-                                   state.dec_kv.data() + loop * 2 * 4 * 122 * 40);
-        dense_into("dec.out.weight", rows_out, 160, 160, copy_rows(a.data(), 160, 160), y.data(), true);
-        dense_into("dec.up.weight", rows_out, 160, 640, [&](int f, float* row) {
-            std::copy_n(y.data() + static_cast<size_t>(f) * 160, 160, row);
-            layer_norm(row, 160, norm2_gain.data(), norm2_bias.data());
-        }, u.data());
-        dense_into("dec.down.weight", rows_out, 320, 160, [&](int f, float* row) {
-            const float* src = u.data() + static_cast<size_t>(f) * 640;
-            silu_into(src, src + 320, row, 320);
-        }, y.data(), true);
+        {
+            const Values a = attention(dec, qkv, keys, rows_out, committed, state.dec_pos, dec_rope,
+                                       w("dec.sink").data() + loop * 2 * 4 * 2 * 40,
+                                       state.dec_kv.data() + loop * 2 * 4 * 122 * 40);
+            dense_into("dec.out.weight", rows_out, 160, 160, copy_rows(a.data(), 160, 160), y.data(), true);
+        }
+        for_blocks(rows_out, kUpBlock, [&](int f0, int count) {
+            float* rows_y = y.data() + static_cast<size_t>(f0) * 160;
+            dense_into("dec.up.weight", count, 160, 640, [&](int f, float* row) {
+                std::copy_n(rows_y + f * 160, 160, row);
+                layer_norm(row, 160, norm2_gain.data(), norm2_bias.data());
+            }, u.data());
+            dense_into("dec.down.weight", count, 320, 160, [&](int f, float* row) {
+                const float* src = u.data() + f * 640;
+                silu_into(src, src + 320, row, 320);
+            }, rows_y, true);
+        });
         probe(("dec_loop" + std::to_string(loop)).c_str(), y);
         if (runtime_cancelled()) throw std::runtime_error("Chotu cancelled");
     }
-    const Values head = dense(y, needed(3), 160, 88, "head.weight");
+    Values().swap(qkv);
+    Values head = dense(y, needed(3), 160, 88, "head.weight");
     probe("head", head);
+    return head;
+}
+
+void ChotuModel::vocode(Values head, int n, const float* voice, ChotuState& state,
+                        std::vector<float>& audio) const {
+    const int head_rows = static_cast<int>(head.size() / 88);
 
     // ── Vocoder features: committed frames plus one lookahead frame ──
     // [log-f0 | voicing | mcep/4 (48) | band aperiodicity (5) | latent (32) | extra]
-    const int n = committed;
     Values feat(static_cast<size_t>(n + 4) * 88), lf0(n), voicing(n), mcep(static_cast<size_t>(n) * 48),
         bap(static_cast<size_t>(n) * 5);
     std::copy(state.stem.begin(), state.stem.end(), feat.begin());
     const auto &mcep_std = w("mcep_std"), &mcep_mean = w("mcep_mean");
-    for (int f = 0; f < n + 1 && f < frames; ++f) {
+    for (int f = 0; f < n + 1 && f < head_rows; ++f) {
         const float* hr = head.data() + static_cast<size_t>(f) * 88;
         float* row = feat.data() + static_cast<size_t>(f + 3) * 88;
         const float l = std::clamp(hr[0] * 0.32925286889076233f + 4.953090667724609f, 3.85f, 6.2f);
@@ -706,6 +739,7 @@ void ChotuModel::step(const std::vector<int32_t>& ids, int commit, const float* 
         for (int c = 0; c < 48; ++c) mcep[f * 48 + c] = hr[2 + c] * mcep_std[c] + mcep_mean[c];
         std::copy_n(row + 50, 5, bap.data() + f * 5);
     }
+    Values().swap(head);
     probe("voc_feat", feat);
     std::copy_n(feat.data() + static_cast<size_t>(n) * 88, 3 * 88, state.stem.begin());
 
@@ -716,50 +750,52 @@ void ChotuModel::step(const std::vector<int32_t>& ids, int commit, const float* 
     dense_into("voc.stem.weight", n, 440, 120, copy_rows(feat.data(), 440, 88), z.data());
     const auto &stem_gain = w("voc.stem_norm.weight"), &stem_shift = w("voc.stem_norm.bias");
     for_rows(n, [&](int f) { layer_norm(z.data() + static_cast<size_t>(f) * 120, 120, stem_gain.data(), stem_shift.data()); });
+    Values().swap(feat);
     probe("voc_stem", z);
+    const Values spk(voice + 96, voice + kVoiceWidth);
     Values vfilm = dense(spk, 1, 128, 16, "voc.film0.weight");
     for (float& v : vfilm) v = silu(v);
     vfilm = dense(vfilm, 1, 16, 960, "voc.film2.weight"); // [block][scale/shift][120]
 
     // Four ConvNeXt blocks: causal depthwise k=7 with dilation 1, 2, 4, 8.
     // The depthwise conv, norm and FiLM run as pw1 loads its rows; SiLU as
-    // pw2 loads its rows.
-    Values inner(static_cast<size_t>(n) * 240); // pw1 output, 240 wide
+    // pw2 loads its rows. Frames only read earlier ones, so the residual can
+    // be added in place, a block of frames at a time from the last one back.
+    Values inner(static_cast<size_t>(std::min(n, kInnerBlock)) * 240); // pw1 output, 240 wide
+    Values carry(48 * 120);
     for (int b = 0, offset = 0; b < 4; ++b) {
         const std::string p = "voc.blocks." + std::to_string(b) + ".";
         const int dil = 1 << b, tail = 6 * dil;
         float* past = state.conv.data() + offset * 120; // the `tail` frames before z
         offset += tail;
+        // This block's last `tail` input frames, for the next call.
+        const int kept = std::max(0, tail - n);
+        std::copy_n(past + (tail - kept) * 120, kept * 120, carry.data());
+        std::copy_n(z.data() + static_cast<size_t>(n - (tail - kept)) * 120, (tail - kept) * 120, carry.data() + kept * 120);
         const auto &dw = w(p + "dwconv.weight"), &dw_bias = w(p + "dwconv.bias"),
                    &gain = w(p + "norm.weight"), &shift = w(p + "norm.bias");
-        dense_into(p + "pw1.weight", n, 120, 240, [&](int f, float* row) {
-            std::copy_n(dw_bias.data(), 120, row);
-            for (int k = 0; k < 7; ++k) {
-                const int i = f + k * dil;
-                const float* src = i < tail ? past + i * 120 : z.data() + static_cast<size_t>(i - tail) * 120;
-                for (int c = 0; c < 120; ++c) row[c] += dw[c * 7 + k] * src[c];
-            }
-            layer_norm(row, 120, gain.data(), shift.data());
-            for (int c = 0; c < 120; ++c) row[c] = row[c] * (1 + vfilm[b * 240 + c]) + vfilm[b * 240 + 120 + c];
-        }, inner.data());
-        // Carry this block's last `tail` input frames to the next call.
-        if (n >= tail) {
-            std::copy_n(z.data() + static_cast<size_t>(n - tail) * 120, tail * 120, past);
-        } else {
-            std::move(past + n * 120, past + tail * 120, past);
-            std::copy_n(z.data(), n * 120, past + (tail - n) * 120);
-        }
-        dense_into(p + "pw2.weight", n, 240, 120, [&](int f, float* row) {
-            const float* src = inner.data() + static_cast<size_t>(f) * 240;
-            silu_into(src, nullptr, row, 240);
-        }, z.data(), true);
+        for_blocks(n, kInnerBlock, [&](int f0, int count) {
+            dense_into(p + "pw1.weight", count, 120, 240, [&](int r, float* row) {
+                std::copy_n(dw_bias.data(), 120, row);
+                for (int k = 0; k < 7; ++k) {
+                    const int i = f0 + r + k * dil;
+                    const float* src = i < tail ? past + i * 120 : z.data() + static_cast<size_t>(i - tail) * 120;
+                    for (int c = 0; c < 120; ++c) row[c] += dw[c * 7 + k] * src[c];
+                }
+                layer_norm(row, 120, gain.data(), shift.data());
+                for (int c = 0; c < 120; ++c) row[c] = row[c] * (1 + vfilm[b * 240 + c]) + vfilm[b * 240 + 120 + c];
+            }, inner.data());
+            dense_into(p + "pw2.weight", count, 240, 120, [&](int r, float* row) {
+                silu_into(inner.data() + r * 240, nullptr, row, 240);
+            }, z.data() + static_cast<size_t>(f0) * 120, true);
+        });
+        std::copy_n(carry.data(), tail * 120, past);
         probe(("voc_block" + std::to_string(b)).c_str(), z);
     }
-    z = layer_norm(z, n, 120, w("voc.out_norm.weight"), w("voc.out_norm.bias"));
+    const auto &out_gain = w("voc.out_norm.weight"), &out_shift = w("voc.out_norm.bias");
+    for_rows(n, [&](int f) { layer_norm(z.data() + static_cast<size_t>(f) * 120, 120, out_gain.data(), out_shift.data()); });
     Values g0 = dense(z, n, 120, 48, "voc.head0.weight");
     for (float& v : g0) v = 0.5f * v * (1 + std::erf(v * 0.70710678f));
-    const Values h2 = dense(g0, n, 48, 771, "voc.head2.weight");
-    probe("voc_head2", h2);
     Values creak = dense(g0, n, 48, 1, "voc.creak.weight");
     Values tilt = dense(z, n, 120, 1, "voc.tilt.weight");
     for (int f = 0; f < n; ++f) {
@@ -767,12 +803,12 @@ void ChotuModel::step(const std::vector<int32_t>& ids, int commit, const float* 
         tilt[f] = sigmoid(tilt[f] + 1.5f) * 0.435f + 0.55f;
     }
     probe("voc_tilt", tilt);
-    const Values env = dense(mcep, n, 48, 514, "voc.phi");
-    const Values ap = dense(bap, n, 5, 257, "voc.bap");
+    Values().swap(z);
 
     // ── Source-filter synthesis per frame, 512-point FFT, 300-sample OLA ──
-    // Frames are independent given their starting pulse phase, so they are
-    // rendered on both cores, 32 at a time; the overlap-add stays in order.
+    // Frames are independent given their starting pulse phase, so each block
+    // computes its filters and is rendered on both cores; the overlap-add
+    // stays in order. Probes see all frames as one block.
     const auto &window = w("voc.window"), &noise_re_table = w("voc.noise_re"), &noise_im_table = w("voc.noise_im"),
                &creak_re_table = w("voc.creak_re"), &creak_im_table = w("voc.creak_im");
     std::vector<float> phase(n + 1, state.phase);
@@ -782,13 +818,16 @@ void ChotuModel::step(const std::vector<int32_t>& ids, int commit, const float* 
         phase[f + 1] = state.phase + sum;
     }
     const bool probing = g_probe != nullptr;
-    Values pulses, pulse_a, pulse_b, spec_a, spec_b, frames_out;
+    const int most = probing ? n : std::min(n, kRenderBlock);
+    Values block(static_cast<size_t>(most) * 512), h2(static_cast<size_t>(most) * 771),
+        env(static_cast<size_t>(most) * 514), ap(static_cast<size_t>(most) * 257);
+    Values pulses, pulse_a, pulse_b, spec_a, spec_b;
     if (probing) {
-        pulses.resize(static_cast<size_t>(n) * 512); frames_out.resize(static_cast<size_t>(n) * 512);
+        pulses.resize(static_cast<size_t>(n) * 512);
         for (Values* v : {&pulse_a, &pulse_b, &spec_a, &spec_b}) v->resize(static_cast<size_t>(n) * 257);
     }
-    // buffer: 512 samples, then 257 bins.
-    auto render = [&](int f, float* buffer, float* frame_out) {
+    // Frame f, the b-th of its block. buffer: 512 samples, then 257 bins.
+    auto render = [&](int f, int b, float* buffer) {
         // Restrict pointers and hoisted per-frame values let the unrolled
         // loops below overlap independent float chains.
         float *__restrict samples = buffer, *__restrict spec = buffer + 512;
@@ -821,10 +860,10 @@ void ChotuModel::step(const std::vector<int32_t>& ids, int commit, const float* 
         const float* noise_im = noise_im_table.data() + (index % 64) * 257;
         const float* creak_re = creak_re_table.data() + (index % 32) * 257;
         const float* creak_im = creak_im_table.data() + (index % 32) * 257;
-        const float* e = env.data() + static_cast<size_t>(f) * 514;
-        const float* hh = h2.data() + static_cast<size_t>(f) * 771;
+        const float* e = env.data() + static_cast<size_t>(b) * 514;
+        const float* hh = h2.data() + static_cast<size_t>(b) * 771;
         const float level = sigmoid((mcep[f * 48] + 9.0f) * 1.5f), voiced = voicing[f], creaky = creak[f];
-        const float* __restrict aperiodic = ap.data() + static_cast<size_t>(f) * 257;
+        const float* __restrict aperiodic = ap.data() + static_cast<size_t>(b) * 257;
         // Bin k's filter; bins 0..255 four lanes at a time (see fast_exp4).
         auto filter = [&](int k, float m, float s, float c, float noise_gain) {
             const float re = m * (hh[k] + 1), im = m * hh[257 + k];
@@ -855,21 +894,22 @@ void ChotuModel::step(const std::vector<int32_t>& ids, int commit, const float* 
         // Imaginary DC/Nyquist parts do not reach the real output.
         spec[1] = spec[513] = 0;
         real_ifft512(spec, samples, twiddles_);
+        float* frame_out = block.data() + static_cast<size_t>(b) * 512;
         for (int i = 0; i < 512; ++i) frame_out[i] = samples[i] * 0.001953125f * win[i];
-        if (probing) std::copy_n(frame_out, 512, frames_out.data() + static_cast<size_t>(f) * 512);
     };
-    constexpr int kBlock = 32;
-    Values block(kBlock * 512);
     audio.reserve(audio.size() + static_cast<size_t>(n) * kHop);
-    for (int f0 = 0; f0 < n; f0 += kBlock) {
-        const int count = std::min(kBlock, n - f0);
+    for (int f0 = 0; f0 < n; f0 += most) {
+        const int count = std::min(most, n - f0);
+        dense_into("voc.head2.weight", count, 48, 771, copy_rows(g0.data() + f0 * 48, 48, 48), h2.data());
+        dense_into("voc.phi", count, 48, 514, copy_rows(mcep.data() + f0 * 48, 48, 48), env.data());
+        dense_into("voc.bap", count, 5, 257, copy_rows(bap.data() + f0 * 5, 5, 5), ap.data());
         parallel_for(count, [&](int b0, int b1) {
             // Internal (4 KB per core): the FFT's scattered writes are slow in cached PSRAM.
             ScratchBuffer buffer(sizeof(float) * (1024 + 4));
-            for (int b = b0; b < b1; ++b) render(f0 + b, static_cast<float*>(buffer.data), block.data() + b * 512);
+            for (int b = b0; b < b1; ++b) render(f0 + b, b, static_cast<float*>(buffer.data));
         });
         for (int b = 0; b < count; ++b) {
-            const float* frame_out = block.data() + b * 512;
+            const float* frame_out = block.data() + static_cast<size_t>(b) * 512;
             for (int i = 0; i < kHop; ++i) {
                 const float s = frame_out[i] + (i < 212 ? state.ola_tail[i] : 0.0f);
                 audio.push_back(std::clamp(s, -0.99f, 0.99f));
@@ -878,12 +918,9 @@ void ChotuModel::step(const std::vector<int32_t>& ids, int commit, const float* 
         }
     }
     if (probing) {
-        probe("voc_pulse", pulses); probe("voc_pulse_a", pulse_a); probe("voc_pulse_b", pulse_b);
-        probe("voc_spec_a", spec_a); probe("voc_spec_b", spec_b); probe("voc_frames", frames_out);
+        probe("voc_head2", h2); probe("voc_pulse", pulses); probe("voc_pulse_a", pulse_a); probe("voc_pulse_b", pulse_b);
+        probe("voc_spec_a", spec_a); probe("voc_spec_b", spec_b); probe("voc_frames", block);
     }
     state.phase = wrap(phase[n]);
-    state.enc_pos += commit;
-    state.dec_pos += committed;
-    state.noise_pos += committed;
 }
 } // namespace inflect

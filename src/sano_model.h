@@ -10,7 +10,8 @@
 
 namespace inflect {
 
-// Duration/acoustic front output: Piperlite latents or nano mel frames.
+// Duration/acoustic front output: nano mel frames, or Piperlite's hidden
+// states, which its decoder widens to latents block by block (4x smaller).
 struct SanoFrontOutput {
     std::vector<int32_t> durations;
     std::vector<float> latent; // GGML/channel-major [channels][frames]
@@ -39,8 +40,7 @@ public:
         const std::vector<int32_t>& durations,
         ggml_backend_t backend) const;
 
-    // Audio goes to sink in order: nano and tiny in chunks as they render,
-    // Piperlite as one block.
+    // Audio goes to sink in order, in chunks as it is computed.
     bool synthesize(
         ModelLoader& loader,
         const std::vector<int32_t>& token_ids,

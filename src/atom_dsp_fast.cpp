@@ -272,13 +272,13 @@ AtomAudio AtomDspFast::render(const AtomModel& model,const AtomFeatures& f,
     for(int i=0;i<samples;++i) result.sum[i]=result.harmonic[i]+result.noise[i];
     if(filter_sum) result.sum=fir(result.sum,fir_weights);
     if(statistics) *statistics=stats;
-    std::fprintf(stderr,"[AtomFast] K=%d prune_db=%.0f fold=%d/%d kept=%.3f skipped=%.3f "
-                 "harmonics_cycles=%u noise_cycles=%u fir_cycles=%u harmonics_ms=%u noise_ms=%u fir_ms=%u\n",
-                 options.control_step,options.prune_db,options.fold_harmonic_fir,options.fold_noise_fir,
-                 static_cast<double>(stats.kept_harmonics)/stats.blocks,
-                 static_cast<double>(stats.skipped_samples)/samples,
-                 noise_started-harmonic_started,fir_started-noise_started,runtime_now_cycles()-fir_started,
-                 noise_ms-harmonic_ms,fir_ms-noise_ms,runtime_now_ms()-fir_ms);
+    runtime_log("[AtomFast] K=%d prune_db=%.0f fold=%d/%d kept=%.3f skipped=%.3f "
+                "harmonics_cycles=%u noise_cycles=%u fir_cycles=%u harmonics_ms=%u noise_ms=%u fir_ms=%u\n",
+                options.control_step,options.prune_db,options.fold_harmonic_fir,options.fold_noise_fir,
+                static_cast<double>(stats.kept_harmonics)/stats.blocks,
+                static_cast<double>(stats.skipped_samples)/samples,
+                noise_started-harmonic_started,fir_started-noise_started,runtime_now_cycles()-fir_started,
+                noise_ms-harmonic_ms,fir_ms-noise_ms,runtime_now_ms()-fir_ms);
     mem_trace_heap("Atom fast FIR and sum");
     return result;
 }

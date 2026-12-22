@@ -82,10 +82,18 @@ AtomFrontend::~AtomFrontend() { if(file_) std::fclose(file_); }
 void AtomFrontend::load(const std::string& path) {
     if(file_) { std::fclose(file_); file_=nullptr; }
     recent_={};
+    ruleset_=RulesetLexicon();
     file_=std::fopen(path.c_str(),"rb");
     if(!file_) throw std::runtime_error("cannot open Atom ALX2 lexicon: "+path);
     try {
-        std::array<uint8_t,88> h;
+        std::array<uint8_t,88> h{};
+        read_at(file_,0,h.data(),4);
+        if(!std::memcmp(h.data(),"SNLR",4)) {
+            const long size=std::fseek(file_,0,SEEK_END)==0?std::ftell(file_):-1;
+            if(size<0||!ruleset_.load(file_,size)||ruleset_.source()!="ALX2"||ruleset_.language()!="en")
+                throw std::invalid_argument("invalid Atom ruleset (requires SNLR from ALX2)");
+            return;
+        }
         read_at(file_,0,h.data(),h.size());
         if(std::memcmp(h.data(),"ALX2",4)||le(h.data()+4,2)!=1||le(h.data()+6,2)!=88||le(h.data()+8,4))
             throw std::invalid_argument("incompatible Atom lexicon (requires ALX2)");
@@ -115,6 +123,11 @@ bool AtomFrontend::lookup(std::string_view key,Ids& ids) const {
 bool AtomFrontend::read_entry(std::string_view key,Ids& ids) const {
     ids.clear(); if(!file_) throw std::runtime_error("Atom lexicon is not loaded");
     if(key.empty()||key.size()>255) return false;
+    if(ruleset_.loaded()) {
+        if(!ruleset_.lookup(key,ids)) return false;
+        for(uint8_t id:ids) if(!id||!atom_valid_id(id)) throw std::invalid_argument("invalid ruleset phoneme ID");
+        return true;
+    }
     uint64_t hash=14695981039346656037ULL;
     for(unsigned char c:key) { hash^=c; hash*=1099511628211ULL; }
     uint8_t pair[6]; const auto& a=layout_;

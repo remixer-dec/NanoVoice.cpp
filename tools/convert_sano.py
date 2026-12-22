@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Convert a canonical sanoTTS Piperlite F32/F16 GGUF to edge GGUF.
+"""Convert a sanoTTS voice package, or a canonical Piperlite F32/F16 GGUF, to
+edge GGUF.
+
+--package takes any voice directory: Piperlite (manifest.json and
+weights.fp16.bin, bridged through tools/convert_sano_raw.py) or nano and tiny
+(meta.json, tools/convert_sano_dsp.py; F32 only). tools/quantize_sano.py
+derives the quantized files from the F32 output.
 
 The emitted layout is designed for InflectNanoTTS.cpp's packed ESP32-S3
 kernels:
@@ -762,9 +768,12 @@ def write_gguf(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--input", type=Path, required=True,
+    parser.add_argument("--package", type=Path,
+                        help="sanoTTS voice directory (Piperlite, nano or tiny), instead of --input and --config")
+    parser.add_argument("--voice", help="with --package, the voice name to store (default: the package's)")
+    parser.add_argument("--input", type=Path,
                         help="sanoTTS Piperlite canonical F32/F16 GGUF")
-    parser.add_argument("--config", type=Path, required=True,
+    parser.add_argument("--config", type=Path,
                         help="sanoTTS Piperlite manifest.json (or flat config JSON)")
     parser.add_argument("--phoneme-config", type=Path,
                         help="Piper phoneme config when config.json omits phoneme_id_map")
@@ -786,6 +795,32 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--keep-f16", action="append", default=[], metavar="PREFIX")
     parser.add_argument("--keep-q8", action="append", default=[], metavar="PREFIX")
     args = parser.parse_args(argv)
+    if args.package:
+        return convert_package(parser, args)
+    if not args.input or not args.config:
+        parser.error("needs --package, or --input and --config")
+    return convert(args)
+
+
+def convert_package(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
+    voice = ["--voice", args.voice] if args.voice else []
+    if (args.package / "meta.json").is_file():
+        if args.quantize != "f32":
+            parser.error("nano and tiny packages convert to F32; quantize with tools/quantize_sano.py")
+        import convert_sano_dsp
+        return convert_sano_dsp.main(["--package", str(args.package), "--output", str(args.output)] + voice)
+    import tempfile
+    import convert_sano_raw
+    with tempfile.TemporaryDirectory(dir=args.output.parent) as scratch:
+        args.input = Path(scratch) / "canonical.gguf"
+        convert_sano_raw.main(["--voice-dir", str(args.package), "--output", str(args.input),
+                               "--config-out", str(Path(scratch) / "config.json")]
+                              + (["--voice-name", args.voice] if args.voice else []))
+        args.config = args.package / "manifest.json"
+        return convert(args)
+
+
+def convert(args: argparse.Namespace) -> int:
     overrides = parse_quant_overrides(args.quantize_override)
 
     config_json = json.loads(args.config.read_text(encoding="utf-8"))

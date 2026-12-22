@@ -16,7 +16,7 @@ from pathlib import Path
 import unicodedata
 import zipfile
 
-from atom_common import VOCAB_SHA256, sha256_file, write_json
+from atom_common import VOCAB_SHA256, sha256_file
 
 DATA_HASHES = {
     "us_gold.json": "dc414872a49a28ae6c141463d502fd945f3b2fde040484fdc47d00cc4612686f",
@@ -106,15 +106,8 @@ def main() -> None:
     spec = importlib.util.spec_from_file_location("_snl2_writer", path)
     writer = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(writer)
-    buckets, blocks, blob = writer.write_snl2(list(entries.items()), args.out, "en",
+    writer.write_snl2(list(entries.items()), args.out, "en",
         VOCAB_SHA256, magic=b"ALX2", key_normalizer=key_normalizer)
-    write_json(args.out.with_suffix(".manifest.json"), dict(
-        schema="atom-lexicon-v1", magic="ALX2", misaki_version="0.9.4",
-        source_sha256=DATA_HASHES, vocab_sha256=VOCAB_SHA256,
-        sha256=sha256_file(args.out), entries=len(entries), buckets=buckets,
-        blocks=blocks, blob_bytes=blob, pos_defaults=pos_defaults,
-        skipped=skipped, case_sensitive=True,
-        espeak_supplement=False))
     print(f"Wrote {args.out}: {len(entries)} keys, {pos_defaults} POS defaults, {len(skipped)} unsupported words")
 
 

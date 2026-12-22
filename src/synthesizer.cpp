@@ -477,7 +477,7 @@ void Synthesizer::init_backend(int n_threads) {
     if (g_backend) return;
     g_backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
     if (!g_backend) {
-        fprintf(stderr, "[Synthesizer] Failed to init backend\n");
+        runtime_log("[Synthesizer] Failed to init backend\n");
         return;
     }
     int threads = n_threads;
@@ -497,9 +497,9 @@ void Synthesizer::init_backend(int n_threads) {
         ggml_backend_cpu_set_abort_callback(
             g_backend, backend_abort_callback, nullptr);
     }
-    fprintf(stderr, "[Synthesizer] Backend initialized threads=%d runtime_kernels=%s\n",
-            threads,
-            runtime_backend_label());
+    runtime_log("[Synthesizer] Backend initialized threads=%d runtime_kernels=%s\n",
+                threads,
+                runtime_backend_label());
     mem_trace_rss("after backend init");
 }
 
@@ -509,7 +509,7 @@ void Synthesizer::set_backend_threads(int n_threads) {
     }
     ggml_backend_cpu_set_n_threads(g_backend, n_threads);
     g_backend_threads = n_threads;
-    fprintf(stderr, "[Synthesizer] Backend threads set=%d\n", n_threads);
+    runtime_log("[Synthesizer] Backend threads set=%d\n", n_threads);
 }
 
 void Synthesizer::free_backend() {
@@ -569,6 +569,8 @@ bool Synthesizer::load_acoustic(const std::string& path) {
     if (!ok) {
         acoustic_.reset();
         acoustic_loader_.reset();
+    } else {
+        acoustic_loader_->drop_metadata();
     }
     mem_trace_rss("after acoustic load");
     return ok;
@@ -599,6 +601,7 @@ bool Synthesizer::load_vocoder_now(const std::string& path) {
 
     vocoder_ = std::make_unique<VocoderModel>(cfg);
     const bool ok = vocoder_->load(*vocoder_loader_);
+    vocoder_loader_->drop_metadata();
     mem_trace_rss("after vocoder load");
     return ok;
 }
@@ -636,6 +639,7 @@ bool Synthesizer::load_v2(const std::string& model_path,
 #else
     if (!model->load(*loader)) return false;
 #endif
+    loader->drop_metadata(); // the model has read its configuration
     v2_loader_ = std::move(loader);
     v2_frontend_ = std::move(frontend);
     v2_model_ = std::move(model);
@@ -656,7 +660,7 @@ bool Synthesizer::load_sano(const std::string& model_path,
 
     auto model = std::make_unique<SanoModel>();
     if (!model->configure(*loader)) {
-        fprintf(stderr, "[Synthesizer] Sano model metadata is invalid\n");
+        runtime_log("[Synthesizer] Sano model metadata is invalid\n");
         return false;
     }
     // Everything the model reads from the GGUF metadata is now configured.
@@ -664,7 +668,7 @@ bool Synthesizer::load_sano(const std::string& model_path,
 
     auto frontend = std::make_unique<SanoFrontend>();
     if (!frontend->load_lexicon(lexicon_path, model->config())) {
-        fprintf(stderr, "[Synthesizer] Failed to load Sano lexicon\n");
+        runtime_log("[Synthesizer] Failed to load Sano lexicon\n");
         return false;
     }
 
@@ -673,21 +677,20 @@ bool Synthesizer::load_sano(const std::string& model_path,
     sano_loader_ = std::move(loader);
     sano_frontend_ = std::move(frontend);
     sano_model_ = std::move(model);
-    fprintf(stderr,
-            "[Synthesizer] Loaded Sano model=%s lexicon=%s graph=%s "
-            "voice=%s language=%s sample_rate=%d\n",
-            model_path.c_str(), lexicon_path.c_str(),
-            sano_model_->config().graph == SanoGraph::Piperlite ? "piperlite"
-                : sano_model_->config().graph == SanoGraph::Nano ? "nano" : "tiny",
-            sano_model_->config().voice.c_str(),
-            sano_model_->config().language.c_str(), sample_rate_);
+    runtime_log("[Synthesizer] Loaded Sano model=%s lexicon=%s graph=%s "
+                "voice=%s language=%s sample_rate=%d\n",
+                model_path.c_str(), lexicon_path.c_str(),
+                sano_model_->config().graph == SanoGraph::Piperlite ? "piperlite"
+                    : sano_model_->config().graph == SanoGraph::Nano ? "nano" : "tiny",
+                sano_model_->config().voice.c_str(),
+                sano_model_->config().language.c_str(), sample_rate_);
     mem_trace_rss("after sano load");
     return true;
 }
 
 V2FrontendResult Synthesizer::v2_text_to_tokens(const std::string& text) {
     if (!v2_frontend_) {
-        fprintf(stderr, "[Synthesizer] V2 frontend not loaded\n");
+        runtime_log("[Synthesizer] V2 frontend not loaded\n");
         return {};
     }
     return v2_frontend_->process(text);
@@ -699,7 +702,7 @@ int Synthesizer::v2_latent_channels() const {
 
 SanoFrontendResult Synthesizer::sano_text_to_tokens(const std::string& text) {
     if (!sano_frontend_ || !sano_model_) {
-        fprintf(stderr, "[Synthesizer] Sano frontend/model not loaded\n");
+        runtime_log("[Synthesizer] Sano frontend/model not loaded\n");
         return {};
     }
     return sano_frontend_->process(text, sano_model_->config());
@@ -720,7 +723,7 @@ std::vector<float> Synthesizer::synthesize_sano(
         if (!ok) return {};
 #if defined(__cpp_exceptions)
     } catch (const std::bad_alloc&) {
-        fprintf(stderr, "[SanoMemory] combined audio allocation failed\n");
+        runtime_log("[SanoMemory] combined audio allocation failed\n");
         return {};
     }
 #endif
@@ -733,15 +736,14 @@ bool Synthesizer::synthesize_sano_streaming(
     AudioCallback callback
 ) {
     if (!g_backend || !sano_frontend_ || !sano_model_ || !sano_loader_) {
-        fprintf(stderr, "[Synthesizer] Sano model/backend not loaded\n");
+        runtime_log("[Synthesizer] Sano model/backend not loaded\n");
         return false;
     }
     if (!callback) return false;
     if (params.speaking_rate < 0.5f || params.speaking_rate > 2.0f ||
         !std::isfinite(params.speaking_rate)) {
-        fprintf(stderr,
-                "[Synthesizer] Sano speaking_rate out of range: %.3f\n",
-                params.speaking_rate);
+        runtime_log("[Synthesizer] Sano speaking_rate out of range: %.3f\n",
+                    params.speaking_rate);
         return false;
     }
 
@@ -771,27 +773,26 @@ bool Synthesizer::synthesize_sano_streaming(
         const std::string sentence = text.substr(cursor, trimmed_end - cursor);
         cursor = end;
         ++sentences;
-        fprintf(stderr, "[SanoStage] sentence=%zu text_bytes=%zu\n", sentences, sentence.size());
+        runtime_log("[SanoStage] sentence=%zu text_bytes=%zu\n", sentences, sentence.size());
 
         const uint32_t frontend_started = runtime_now_ms();
         const SanoFrontendResult frontend = sano_text_to_tokens(sentence);
-        fprintf(stderr, "[SanoStage] frontend tokens=%zu elapsed_ms=%u\n",
-                frontend.tokens.size(),
-                static_cast<unsigned>(runtime_now_ms() - frontend_started));
+        runtime_log("[SanoStage] frontend tokens=%zu frontend_ms=%u\n",
+                    frontend.tokens.size(),
+                    static_cast<unsigned>(runtime_now_ms() - frontend_started));
         for (const auto& word : frontend.approximated_words) {
-            fprintf(stderr, "[SanoFrontend] OOV pronunciation fallback: %s\n", word.c_str());
+            runtime_log("[SanoFrontend] OOV pronunciation fallback: %s\n", word.c_str());
         }
         for (const auto& word : frontend.spelled_words) {
-            fprintf(stderr, "[SanoFrontend] OOV spelling fallback: %s\n", word.c_str());
+            runtime_log("[SanoFrontend] OOV spelling fallback: %s\n", word.c_str());
         }
         for (const auto& word : frontend.unpronounceable_words) {
-            fprintf(stderr,
-                    "[SanoFrontend] cannot spell OOV word '%s'; rebuild the lexicon "
-                    "with alphabet coverage or add the word with --text/--supplemental\n",
-                    word.c_str());
+            runtime_log("[SanoFrontend] cannot spell OOV word '%s'; rebuild the lexicon "
+                        "with alphabet coverage or add the word with --text/--supplemental\n",
+                        word.c_str());
         }
         if (!frontend.ok || frontend.tokens.empty()) {
-            fprintf(stderr, "[Synthesizer] Sano frontend failed; audio not generated\n");
+            runtime_log("[Synthesizer] Sano frontend failed; audio not generated\n");
             return false;
         }
 
@@ -803,10 +804,9 @@ bool Synthesizer::synthesize_sano_streaming(
                 samples += count;
                 callback(audio, count);
             });
-        fprintf(stderr,
-                "[SanoStage] tokens=%zu samples=%zu speaking_rate=%.3f elapsed_ms=%u\n",
-                frontend.tokens.size(), samples, params.speaking_rate,
-                static_cast<unsigned>(runtime_now_ms() - started_ms));
+        runtime_log("[SanoStage] tokens=%zu samples=%zu speaking_rate=%.3f elapsed_ms=%u\n",
+                    frontend.tokens.size(), samples, params.speaking_rate,
+                    static_cast<unsigned>(runtime_now_ms() - started_ms));
         if (!ok || samples == 0 || runtime_cancelled()) return false;
     }
     return sentences != 0;
@@ -967,6 +967,7 @@ void Synthesizer::synthesize_v2_blanked_tokens_streaming(
             v2_loader_.reset();
             return;
         }
+        v2_loader_->drop_metadata();
     }
 #endif
     const uint32_t duration_started_ms = runtime_now_ms();

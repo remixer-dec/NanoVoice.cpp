@@ -41,6 +41,12 @@ public:
     void step(const std::vector<int32_t>& ids, int commit, const float* voice,
               ChotuState& state, std::vector<float>& audio) const;
 private:
+    // Head outputs [frame][88] for the committed frames and up to one more.
+    ChotuFloats predict(const std::vector<int32_t>& ids, int commit, const float* voice,
+                        ChotuState& state, int& committed) const;
+    // Source-filter vocoder: appends n * 300 samples to `audio`.
+    void vocode(ChotuFloats head, int n, const float* voice, ChotuState& state,
+                std::vector<float>& audio) const;
     // A matrix as stored in the GGUF, expanded row by row where it is used.
     struct Packed {
         int type = 0;

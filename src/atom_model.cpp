@@ -263,7 +263,7 @@ Values regulate(const Values& x, int width, const std::vector<int32_t>& duration
             for (int c = 0; c < width; ++c) y[t*width+c] += a*x[i*width+c];
         }
     }
-    std::fprintf(stderr,"[Atom] regulator_max_active_tokens=%zu cutoff_logit=16\n",maximum_active);
+    runtime_log("[Atom] regulator_max_active_tokens=%zu cutoff_logit=16\n",maximum_active);
     return y;
 }
 
@@ -748,7 +748,7 @@ void AtomModel::load(const std::string& path) {
     fir_response_ready_=false;
     mem_trace_rss("Atom weights loaded");
     mem_trace_heap("Atom weights loaded");
-    std::fprintf(stderr, "[Atom] loaded %zu F32 tensors, 157190 parameters\n", weights_.size());
+    runtime_log("[Atom] loaded %zu F32 tensors, 157190 parameters\n", weights_.size());
 }
 void AtomModel::dump_weights() const {
     for (const auto& entry : weights_) atom_dump("weights/" + entry.first, entry.second);
@@ -833,9 +833,9 @@ AtomFeatures AtomModel::predict(const std::vector<int32_t>& ids, int speaker, in
     atom_dump("harmonic_log",result.harmonic_log); atom_dump("noise_log",result.noise_log);
     atom_dump("frame_lengths",std::vector<int32_t>{frames});
     atom_dump("speaker_ids",std::vector<int32_t>{speaker});
-    std::fprintf(stderr,"[Atom] encoder_cycles=%u decoder_cycles=%u encoder_ms=%u decoder_ms=%u frames=%d\n",
-                 decoder_started-encoder_started,runtime_now_cycles()-decoder_started,
-                 decoder_ms-encoder_ms,runtime_now_ms()-decoder_ms,frames);
+    runtime_log("[Atom] encoder_cycles=%u decoder_cycles=%u encoder_ms=%u decoder_ms=%u frames=%d\n",
+                decoder_started-encoder_started,runtime_now_cycles()-decoder_started,
+                decoder_ms-encoder_ms,runtime_now_ms()-decoder_ms,frames);
     mem_trace_rss("Atom features");
     mem_trace_heap("Atom features");
     return result;

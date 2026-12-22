@@ -7,12 +7,20 @@ needs no Python and no network.
 
 | Model | Languages and voices | Time to speech | RTF | Peak RAM | Download size | License |
 | --- | --- | --- | --- | --- | --- | --- |
-| [Inflect Atom v3](https://huggingface.co/remixerdec/Inflect-Atom-v3-GGUF) | English: x6 | 1.4 s cold, 0.8 s warm | 0.72 | 2.5 MB | 0.64 MB + 8.25 MB lexicon | Apache-2.0 |
-| [Chotu-TTS v0.3](https://huggingface.co/remixerdec/Chotu-TTS-v0.3-GGUF) | English: x8 | 1.2 s warm, 1.7 s cold | 0.92–1.10<br>depending on voice | 2.4 MB | 0.75 MB + 8.25 MB lexicon | Apache-2.0 |
-| [sanoTTS Piperlite](https://huggingface.co/remixerdec/SanoTTS-GGUF) | English: x5; Vietnamese: x1; Indonesian: x1; Russian: x3; Spanish: x1 | 3.0 s | N/A | 2.4 MB | 0.34–1.12 MB per voice + lexicon | GPL-3.0 |
+| [Inflect Atom v3](https://huggingface.co/remixerdec/Inflect-Atom-v3-GGUF) | English: x6 | 1.0 s cold, 0.5 s warm | 0.66–0.74 | 1.1–2.1 MB | 0.64 MB + 1.99 MB lexicon | Apache-2.0 |
+| [Chotu-TTS v0.3](https://huggingface.co/remixerdec/Chotu-TTS-v0.3-GGUF) | English: x8 | 1.9 s cold, 1.2 s warm | 0.91–1.10<br>depending on voice | 2.5–3.0 MB | 0.75 MB + 1.99 MB lexicon | Apache-2.0 |
+| [sanoTTS tiny](https://huggingface.co/remixerdec/SanoTTS-GGUF) (26K) | English: x1 | 0.5 s | 0.32–0.33 | 0.4–0.7 MB | 0.04 MB + 0.52 MB lexicon | GPL-3.0 |
+| [sanoTTS nano](https://huggingface.co/remixerdec/SanoTTS-GGUF) (110K) | Russian: x1; Spanish: x1 | 0.6 s | 0.45–0.63 | 0.6–0.9 MB | 0.11 MB + 0.26–0.41 MB lexicon | GPL-3.0 |
+| [sanoTTS Piperlite](https://huggingface.co/remixerdec/SanoTTS-GGUF) | English: x4; Vietnamese: x1; Indonesian: x1; Russian: x2 | 1.6 s (0.51M voice) | 1.5–1.9 (0.51M voice) | 1.3–2.0 MB (0.51M voice) | 0.34–1.12 MB per voice + lexicon | GPL-3.0 |
 | [Inflect-Nano v1](https://huggingface.co/remixerdec/Inflect-Nano-v1-GGUF) | English | 3.5 s Griffin-Lim<br>15.3 s neural | N/A | 1.3 MB Griffin-Lim<br>4.7 MB neural | 2.9 MB + 2.5 MB dictionary | Apache-2.0 |
 | [Inflect-Nano v2](https://huggingface.co/remixerdec/Inflect-Nano-v2-GGUF) | English | 20.1 s | N/A | 6.4 MB | 2.50 MB + 1.6 MB lexicon | Apache-2.0 |
 | [Inflect-Micro v2](https://huggingface.co/remixerdec/Inflect-Micro-v2-GGUF) | English | N/A | N/A | — | 5.46 MB + 1.6 MB lexicon | Apache-2.0 |
+
+Measured on an ESP32-S3. Time to speech is for the word "hey", from request to
+first audio, including model loading when cold. RTF is synthesis time without
+loading divided by audio length; below 1 is faster than realtime. RAM ranges run
+from "hey" to a 75-character sentence. Larger Piperlite voices are slower and
+need more memory.
 
 Model links go to the converted GGUF weights. The upstream models are
 [Inflect-Nano v1](https://huggingface.co/owensong/Inflect-Nano-v1),
@@ -35,13 +43,13 @@ tools/convert.py                 Inflect v1: PyTorch checkpoint to GGUF
 tools/compile_cmudict.py         Inflect v1: cmudict.rep to cmudict.bin
 tools/convert_v2.py              Inflect v2: checkpoint to GGUF, quantization
 tools/compile-v2-lexicon.py      Inflect v2: eSpeak lexicon to lexicon.bin
-tools/convert_sano.py            Sano: canonical Piperlite GGUF conversion
-tools/convert_sano_dsp.py        Sano: nano and tiny voice package conversion
+tools/convert_sano.py            Sano: voice package (Piperlite, nano, tiny) to GGUF
 tools/quantize_sano.py           Sano: calibrated Q2_K, and nano/tiny Q8_0/Q4_0, from the F32 GGUF
-tools/compile-sano-lexicon.py    Sano: Piper phoneme lexicon
+tools/compile-sano-lexicon.py    Sano: word list to Piper phoneme dictionary (SNL2)
 tools/convert_atom.py            Inflect Atom: export to lossless F32 GGUF
 tools/quantize_atom.py           Inflect Atom: Q4_0 and Q2_K from the F32 GGUF
-tools/compile-atom-lexicon.py    Inflect Atom, Chotu: Misaki dictionaries to lexicon.alx
+tools/compile-atom-lexicon.py    Inflect Atom, Chotu: Misaki dictionaries to one dictionary (ALX2)
+tools/compile-ruleset.py         Sano, Atom, Chotu: dictionary to the runtime lexicon.nvl
 tools/convert_chotu.py           Chotu: ONNX export to lossless F32 GGUF
 tools/quantize_chotu.py          Chotu: Q8_0, Q4_0 and Q2_K from the F32 GGUF
 ```
@@ -107,7 +115,7 @@ The CLI expects explicit asset paths:
 `--model DIR [--voice NAME]` instead finds the model in a directory, the same
 way the device walks `/sdcard/tts`: every `.gguf` in it or up to three folders
 below is recognized by its architecture and paired with the nearest lexicon
-of its kind (`.snl`, `.alx`, or a `.bin` by its magic) and, for v1, the nearest
+of its kind (`.nvl`, or `.bin` for v1 and v2) and, for v1, the nearest
 vocoder. A model is named after its folder when it is the only one there,
 otherwise after its file. `--voice` picks a model by that name, or names an
 Atom or Chotu speaker; without it the first model found is used.
@@ -158,30 +166,23 @@ NumPy, and the `gguf` package. Lexicon generation also needs the host eSpeak
 and phonemizer dependencies used by sanoTTS. All graphs share the lexicon
 format.
 
-Convert a canonical Piperlite GGUF, or a nano/tiny voice package (the
-directory holding `meta.json`), and compile its runtime lexicon:
+Convert any Sano voice package (Piperlite, nano or tiny) to a lossless F32
+GGUF, then quantize it, and compile its runtime lexicon:
 
 ```bash
-python tools/convert_sano.py \
-  --input /path/to/canonical-sano-piperlite.gguf \
-  --config /path/to/manifest.json \
-  --phoneme-config /path/to/piper-phoneme-config.json \
-  --output /path/to/sano-amy.gguf \
-  --quantize q4_0_e
-
-python tools/convert_sano_dsp.py \
-  --package /path/to/ru-irina-nano \
-  --output /path/to/sano-ru-irina-nano-f32.gguf
+python tools/convert_sano.py --package /path/to/ru-irina-nano \
+  --output /path/to/sano-ru-irina-nano-f32.gguf --quantize f32
 python tools/quantize_sano.py --type q8_0 \
   --in /path/to/sano-ru-irina-nano-f32.gguf \
   --out /path/to/sano-ru-irina-nano-q8_0.gguf
 ```
 
-Q2_K (any graph, Piperlite via `convert_sano.py --quantize f32`) and the
-nano/tiny Q4_0 are calibrated on text in the voice's language:
+Piperlite packages also convert straight to `--quantize q4_0_e` or `q8_0`.
+Q2_K (any graph) and the nano/tiny Q4_0 are calibrated on text in the voice's
+language:
 
 ```bash
-build/quant-calibrate sano /path/to/sano-amy-f32.gguf /path/to/sano_lexicon.snl \
+build/quant-calibrate sano /path/to/sano-amy-f32.gguf /path/to/lexicon.nvl \
   tools/quant-calibration.txt amy.stats
 python tools/quantize_sano.py --type q2_k --stats amy.stats --refine \
   --in /path/to/sano-amy-f32.gguf --out /path/to/sano-amy-q2_k.gguf
@@ -192,14 +193,15 @@ python tools/compile-sano-lexicon.py \
   --phoneme-config /path/to/piper-phoneme-config.json \
   --cmudict /path/to/cmudict.bin \
   --format snl2 \
-  --output /path/to/sano_lexicon.snl
+  --output /path/to/sano-dictionary.nvl
+python tools/compile-ruleset.py --lexicon /path/to/sano-dictionary.nvl --output /path/to/lexicon.nvl
 ```
 
 Use the existing build and run instructions above with these Sano-specific
 options:
 
 - `--model /path/to/sano-amy.gguf`: load the converted model
-- `--lexicon /path/to/sano_lexicon.snl`: load the compiled lexicon
+- `--lexicon /path/to/lexicon.nvl`: load the compiled lexicon
 - `--speaking-rate 1.0`: set the Sano speaking rate
 
 ### Griffin-Lim backend
@@ -227,7 +229,7 @@ fastest and the recommended model.
 ```bash
 ./build/<os>-<arch>/nanovoice \
   --model /path/to/atom-v3.gguf \
-  --lexicon /path/to/atom-lexicon.alx \
+  --lexicon /path/to/lexicon.nvl \
   --voice james \
   -t "Hello world." \
   -o output.wav
@@ -240,13 +242,13 @@ weight-tied transformer predicts durations and acoustic features, and a small
 ConvNeXt network drives a pulse-and-noise vocoder, so no neural waveform decoder
 is needed. Output is 24 kHz. The GGUF is converted from the fp32 export and can
 be quantized to as little as 0.42 MB. Chotu shares Atom's phoneme vocabulary and
-lexicon. On the ESP32-S3 it runs at about realtime (RTF 0.92–1.10), and playback starts
+lexicon. On the ESP32-S3 it runs at about realtime (RTF 0.91–1.10), and playback starts
 before synthesis finishes.
 
 ```bash
 ./build/<os>-<arch>/nanovoice \
   --model /path/to/chotu-v0.3.gguf \
-  --lexicon /path/to/atom-lexicon.alx \
+  --lexicon /path/to/lexicon.nvl \
   --voice af_heart \
   -t "Hello world." \
   -o output.wav

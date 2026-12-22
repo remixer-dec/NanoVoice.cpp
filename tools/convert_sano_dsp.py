@@ -250,12 +250,12 @@ def load_tiny(root: Path, meta_json: dict) -> tuple[dict, dict, dict]:
     return tensors, ints, synth
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--package", type=Path, required=True, help="voice directory with meta.json")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--voice", help="voice name (default: meta.json key)")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     import gguf
 
     meta_json = json.loads((args.package / "meta.json").read_text(encoding="utf-8"))

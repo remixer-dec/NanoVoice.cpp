@@ -85,7 +85,7 @@ int atom_main(int argc,char** argv) {
             else if(option=="-j"||option=="--threads") integer(value(),1,256);
             else if(option=="--help"||option=="-h") {
                 std::puts("--model MODEL.gguf (--phonemes PHONES | --token-file IDS | --atom-features-dir DIR)\n"
-                          "  or: --lexicon lexicon.alx -t TEXT [--atom-frontend-only]\n"
+                          "  or: --lexicon lexicon.nvl -t TEXT [--atom-frontend-only]\n"
                           "  --voice hope|sophia|cassidy|james|jasper|mark --atom-dsp exact|fast\n"
                           "  --atom-control-step 15|30|60 --atom-prune-db 60 --atom-fold-fir none|both|harmonic|noise\n"
                           "  --noise-file noise.f32 --atom-predict-only --atom-dump-weights -o audio.wav\n"

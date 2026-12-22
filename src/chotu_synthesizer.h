@@ -18,7 +18,6 @@ public:
 private:
     ChotuModel model_;
     AtomFrontend frontend_;
-    ChotuState state_;
     bool loaded_ = false;
 };
 } // namespace inflect

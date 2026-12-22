@@ -1,6 +1,7 @@
 #include "sano_dsp.h"
 
 #include "fast_math.h"
+#include "inflect-nano.h"
 
 #include <algorithm>
 #include <cmath>
@@ -85,12 +86,12 @@ float gelu(float x) { return 0.5f * x * (1.0f + std::erf(x * 0.70710678f)); }
 
 bool read(ModelLoader& loader, const std::string& name, size_t count, SanoFloats& out) {
     if (!loader.has_tensor(name)) {
-        std::fprintf(stderr, "[SanoDsp] missing tensor %s\n", name.c_str());
+        runtime_log("[SanoDsp] missing tensor %s\n", name.c_str());
         return false;
     }
     loader.read_f32(name, "sanotts", out);
     if (count && out.size() != count) {
-        std::fprintf(stderr, "[SanoDsp] tensor %s has %zu values, expected %zu\n", name.c_str(), out.size(), count);
+        runtime_log("[SanoDsp] tensor %s has %zu values, expected %zu\n", name.c_str(), out.size(), count);
         return false;
     }
     return true;
@@ -134,7 +135,7 @@ bool SanoDsp::load(ModelLoader& loader, const SanoConfig& config) {
             ok = read_dense(loader, "dsp.input", config.acoustic_out_channels * input_kernel_, width_, input_) &&
                  read(loader, "dsp.norm.weight", width_, norm_w_) && read(loader, "dsp.norm.bias", width_, norm_b_);
         }
-        frame_blocks_.resize(std::max(0, loader.get_i32("sanotts.dsp.blocks", 0)));
+        frame_blocks_.resize(std::max<int32_t>(0, loader.get_i32("sanotts.dsp.blocks", 0)));
         for (size_t b = 0; ok && b < frame_blocks_.size(); ++b) {
             const std::string key = "sanotts.dsp.block" + std::to_string(b) + "_left";
             ok = load_block(loader, "dsp.blocks." + std::to_string(b), width_, kernel, hidden,
@@ -154,8 +155,8 @@ bool SanoDsp::load(ModelLoader& loader, const SanoConfig& config) {
                  read_dense(loader, "tiny.head", width_, kControls, head_);
             if (ok) duration_b_ = bias[0];
         }
-        token_blocks_.resize(std::max(0, loader.get_i32("sanotts.tiny.token_blocks", 0)));
-        frame_blocks_.resize(std::max(0, loader.get_i32("sanotts.tiny.frame_blocks", 0)));
+        token_blocks_.resize(std::max<int32_t>(0, loader.get_i32("sanotts.tiny.token_blocks", 0)));
+        frame_blocks_.resize(std::max<int32_t>(0, loader.get_i32("sanotts.tiny.frame_blocks", 0)));
         for (size_t b = 0; ok && b < token_blocks_.size(); ++b)
             ok = load_block(loader, "tiny.token_blocks." + std::to_string(b), width_, kernel, hidden, -1,
                             token_blocks_[b]);
@@ -168,8 +169,8 @@ bool SanoDsp::load(ModelLoader& loader, const SanoConfig& config) {
     loader.release_selected();
     if (!ok || loader.get_i32("sanotts.synth.harm_bands", 0) != kHarmBands ||
         loader.get_i32("sanotts.synth.noise_bands", 0) != kNoiseBands) {
-        std::fprintf(stderr, "[SanoDsp] invalid %s network or synth tensors\n",
-                     config.graph == SanoGraph::Nano ? "nano" : "tiny");
+        runtime_log("[SanoDsp] invalid %s network or synth tensors\n",
+                    config.graph == SanoGraph::Nano ? "nano" : "tiny");
         return false;
     }
     std::copy(theta.begin(), theta.end(), theta_.begin());
@@ -208,12 +209,15 @@ bool SanoDsp::load(ModelLoader& loader, const SanoConfig& config) {
         // is linear in the 40 bands: each band's phase response is a basis.
         minphase_bins_.assign(static_cast<size_t>(kPhaseBins) * kHarmBands, 0.0f);
         SanoFloats spectrum(2 * kPhaseBins), signal(2 * kTable);
+        // Once per bin, not per band: double math is in software on the ESP32.
+        std::vector<double> positions(kPhaseBins);
+        for (int k = 0; k < kPhaseBins; ++k)
+            positions[k] = band_position(static_cast<double>(k) * kSampleRate / kTable, kHarmBands);
         for (int band = 0; band < kHarmBands; ++band) {
             std::fill(spectrum.begin(), spectrum.end(), 0.0f);
             for (int k = 0; k < kPhaseBins; ++k) {
-                const double position = band_position(static_cast<double>(k) * kSampleRate / kTable, kHarmBands);
-                const int lo = std::min(static_cast<int>(position), kHarmBands - 2);
-                const double frac = position - lo;
+                const int lo = std::min(static_cast<int>(positions[k]), kHarmBands - 2);
+                const double frac = positions[k] - lo;
                 spectrum[2 * k] = static_cast<float>(lo == band ? 1 - frac : lo + 1 == band ? frac : 0);
             }
             inverse_real_fft(spectrum.data(), signal.data(), kTable, twiddles_.data());
@@ -320,12 +324,12 @@ std::vector<int32_t> SanoDsp::tiny_durations(const std::vector<int32_t>& ids, fl
         // integer conversion stays defined (longer totals are rejected).
         const float value = std::min(std::expm1(log_duration) * length_scale, static_cast<float>(max_frames));
         if (!std::isfinite(value)) return {};
-        durations[n] = std::max(1, sano_round_half_even(value));
+        durations[n] = std::max<int32_t>(1, sano_round_half_even(value));
         total += durations[n];
     }
     if (total > max_frames) {
-        std::fprintf(stderr, "[SanoDsp] frame cap exceeded: %lld > %d; split text into shorter phrases\n",
-                     static_cast<long long>(total), max_frames);
+        runtime_log("[SanoDsp] frame cap exceeded: %lld > %d; split text into shorter phrases\n",
+                    static_cast<long long>(total), max_frames);
         return {};
     }
     return durations;

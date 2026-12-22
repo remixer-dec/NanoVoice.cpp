@@ -26,6 +26,8 @@ QUANTIZER="${QUANTIZER:-$SCRIPT_DIR/quantize_sano.py}"
 CALIBRATE="${CALIBRATE:-$ROOT_DIR/build/quant-calibrate}"
 LEXICON_COMPILER="${LEXICON_COMPILER:-$SCRIPT_DIR/compile-sano-lexicon.py}"
 LEXICON_SOURCE_DIR="${LEXICON_SOURCE_DIR:-$SANO_REF/lexicons}"
+RULESET_COMPILER="${RULESET_COMPILER:-$SCRIPT_DIR/compile-ruleset.py}"
+LEXICON_OUT_DIR="${LEXICON_OUT_DIR:-$ROOT_DIR/out/lexicons}"
 JOBS="${JOBS:-4}"
 
 source "$SCRIPT_DIR/sano_voices.sh"
@@ -48,18 +50,25 @@ build_lexicon() {
     local out_dir="$3"
     local sample_text="$4"
 
-    local lexicon="$out_dir/lexicon.snl"
+    # The SNL2 source stays in out/lexicons/ for recompiling; the package
+    # gets the SNLR ruleset compiled from it.
+    local source="$LEXICON_OUT_DIR/sano-$language-snl2.nvl"
+    local lexicon="$out_dir/lexicon.nvl"
     local full_words="${WORD_LIST:-$LEXICON_SOURCE_DIR/${language}_words.txt}"
+    local manifest=()
+    [[ ! -f "$out_dir/manifest.json" ]] || manifest=(--manifest "$out_dir/manifest.json")
 
     require_file "$full_words"
     echo "  lexicon: using word list $full_words" >&2
+    mkdir -p "$LEXICON_OUT_DIR"
     "$PYTHON" "$LEXICON_COMPILER" \
         --phoneme-config "$phoneme_config" \
         --word-list "$full_words" \
         --text "$sample_text" \
         --format "${LEXICON_FORMAT:-snl2}" \
-        --output "$lexicon" \
+        --output "$source" \
         --jobs "$JOBS" >&2
+    "$PYTHON" "$RULESET_COMPILER" --lexicon "$source" --output "$lexicon" ${manifest[@]+"${manifest[@]}"} >&2
 
     echo "$lexicon"
 }
